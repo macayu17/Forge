@@ -1,0 +1,19 @@
+[package]
+name = "forge-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FORGE terminal UI \u2014 Ratatui frontend connected to forge-daemon"
+
+[[bin]]
+name = "forge-tui"
+path = "src/main.rs"
+
+[dependencies]
+forge-shared = { path = "../forge-shared" }
+tokio = { version = "1", features = ["full"] }
+ratatui = "0.29"
+crossterm = "0.28"
+anyhow = "1"
+uuid = { version = "1", features = ["v4"] }
+serde_json = "1"

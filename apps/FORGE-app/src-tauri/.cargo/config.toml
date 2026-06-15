@@ -1,0 +1,6 @@
+[target.x86_64-pc-windows-gnu]
+# Workaround for mingw-w64 ld: "export ordinal too large" when linking
+# Tauri + WebView2 + the entire windows-sys surface area. Hiding all
+# transitively-included static-lib symbols keeps the export ordinal table
+# well under the 16-bit cap.
+rustflags = ["-C", "link-arg=-Wl,--exclude-libs,ALL"]

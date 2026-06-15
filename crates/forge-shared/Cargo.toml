@@ -1,0 +1,13 @@
+[package]
+name = "forge-shared"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared types and IPC protocol definitions for FORGE"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"

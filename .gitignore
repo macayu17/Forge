@@ -1,0 +1,53 @@
+# Rust / Cargo
+target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# Tauri / GUI build artifacts
+apps/forge-app/dist/
+apps/forge-app/src-tauri/target/
+apps/forge-app/src-tauri/Cargo.lock
+apps/forge-app/src-tauri/gen/
+
+# Node / Vite / npm
+node_modules/
+**/node_modules/
+.pnp/
+.pnp.js
+
+# Logs / runtime data
+*.log
+*.log.*
+logs/
+
+# Local daemon data and pipes (never commit)
+FORGE.db
+FORGE.db-shm
+FORGE.db-wal
+data-test/
+.forge/
+
+# Local Claude / agent auth (never commit)
+.claude/
+.codex/
+opencode.json
+opencode.local.json
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# Env / secrets
+.env
+.env.local
+.env.*.local
+
+# Coverage / artifacts
+coverage/
+*.profraw
+*.profdata

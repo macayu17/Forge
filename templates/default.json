@@ -1,0 +1,13 @@
+{
+  "name": "Default",
+  "description": "A basic workspace with default settings",
+  "icon": "📁",
+  "sessionTemplates": [],
+  "defaultEnvVars": [],
+  "mcpServers": [],
+  "gitConfig": {
+    "autoDetect": true,
+    "useWorktrees": false
+  },
+  "layoutPreset": "single"
+}
