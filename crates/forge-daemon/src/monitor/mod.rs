@@ -1,6 +1,6 @@
-use sysinfo::System;
 use chrono::Utc;
 use forge_shared::types::session::ResourceSnapshot;
+use sysinfo::System;
 use uuid::Uuid;
 
 pub struct ProcessStats {
@@ -18,6 +18,12 @@ pub struct ResourceMonitor {
     sys: System,
 }
 
+impl Default for ResourceMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ResourceMonitor {
     pub fn new() -> Self {
         let mut sys = System::new_all();
@@ -26,15 +32,16 @@ impl ResourceMonitor {
     }
 
     pub fn get_process_stats(&mut self, pid: u32) -> Option<ProcessStats> {
-        self.sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[sysinfo::Pid::from_u32(pid)]), true);
-        if let Some(process) = self.sys.process(sysinfo::Pid::from_u32(pid)) {
-            Some(ProcessStats {
+        self.sys.refresh_processes(
+            sysinfo::ProcessesToUpdate::Some(&[sysinfo::Pid::from_u32(pid)]),
+            true,
+        );
+        self.sys
+            .process(sysinfo::Pid::from_u32(pid))
+            .map(|process| ProcessStats {
                 cpu_percent: process.cpu_usage(),
                 memory_bytes: process.memory(),
             })
-        } else {
-            None
-        }
     }
 
     pub fn get_system_stats(&mut self) -> SystemStats {

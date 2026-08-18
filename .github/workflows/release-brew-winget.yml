@@ -1,0 +1,56 @@
+name: release-brew-winget
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to inspect, for example v0.1.0"
+        required: true
+  workflow_run:
+    workflows: ["release-gui"]
+    types: [completed]
+
+permissions:
+  contents: write
+
+jobs:
+  checksums:
+    name: publish-release-checksums
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: resolve-tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          tag="${INPUT_TAG:-$HEAD_BRANCH}"
+          case "$tag" in
+            v*) echo "tag=$tag" >> "$GITHUB_OUTPUT" ;;
+            *) echo "No v* tag found for this run"; exit 0 ;;
+          esac
+
+      - name: download-release-assets
+        if: steps.tag.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          mkdir -p release-assets
+          gh release download "$TAG" --dir release-assets --clobber
+
+      - name: write-checksums
+        if: steps.tag.outputs.tag != ''
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: upload-checksums
+        if: steps.tag.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: gh release upload "$TAG" release-assets/SHA256SUMS.txt --clobber

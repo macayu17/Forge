@@ -2,15 +2,14 @@
 // Verifies that the IpcMessage / IpcRequest / IpcResponse types round-trip
 // through serde_json without losing information.
 
-use forge_shared::ipc::{
-    IpcEvent, IpcMessage, IpcMessageBody, IpcRequest, IpcResponse, FullStateData,
-    AddAccountPayload,
-};
-use forge_shared::types::provider::ProviderType;
-use forge_shared::types::workspace::{WorkspaceConfig, CreateWorkspacePayload};
-use forge_shared::types::session::{SessionConfig, SessionState, SessionStatus};
-use forge_shared::types::account::AccountSummary;
 use chrono::Utc;
+use forge_shared::ipc::{
+    AddAccountPayload, FullStateData, IpcEvent, IpcMessage, IpcMessageBody, IpcRequest, IpcResponse,
+};
+use forge_shared::types::account::AccountSummary;
+use forge_shared::types::provider::ProviderType;
+use forge_shared::types::session::{SessionConfig, SessionState, SessionStatus};
+use forge_shared::types::workspace::{CreateWorkspacePayload, WorkspaceConfig};
 use uuid::Uuid;
 
 #[test]
@@ -111,6 +110,18 @@ fn ipc_response_full_state_roundtrip() {
 }
 
 #[test]
+fn ipc_request_delete_session_roundtrip() {
+    let session_id = Uuid::new_v4();
+    let req = IpcRequest::DeleteSession { session_id };
+    let json = serde_json::to_string(&req).unwrap();
+    let back: IpcRequest = serde_json::from_str(&json).unwrap();
+    match back {
+        IpcRequest::DeleteSession { session_id: id } => assert_eq!(id, session_id),
+        other => panic!("unexpected: {:?}", other),
+    }
+}
+
+#[test]
 fn ipc_event_pty_output_roundtrip() {
     let event = IpcEvent::PtyOutput {
         pty_id: "abc".to_string(),
@@ -174,8 +185,223 @@ fn ipc_event_rate_limit_roundtrip() {
     let json = serde_json::to_string(&event).unwrap();
     let back: IpcEvent = serde_json::from_str(&json).unwrap();
     match back {
-        IpcEvent::RateLimitDetected { matched_pattern, .. } => {
+        IpcEvent::RateLimitDetected {
+            matched_pattern, ..
+        } => {
             assert_eq!(matched_pattern, "429");
+        }
+        other => panic!("unexpected: {:?}", other),
+    }
+}
+
+#[test]
+fn ipc_request_flush_all_scrollbacks_roundtrip() {
+    // The variant carries no payload, so the JSON should encode as a
+    // bare tagged enum with a null payload. Round-tripping must
+    // preserve the variant.
+    let req = IpcRequest::FlushAllScrollbacks;
+    let json = serde_json::to_string(&req).unwrap();
+    let back: IpcRequest = serde_json::from_str(&json).unwrap();
+    assert!(
+        matches!(back, IpcRequest::FlushAllScrollbacks),
+        "wrong variant: {:?}",
+        back
+    );
+}
+
+#[test]
+fn ipc_response_flush_report_roundtrip() {
+    let resp = IpcResponse::FlushReport { flushed: 3 };
+    let json = serde_json::to_string(&resp).unwrap();
+    let back: IpcResponse = serde_json::from_str(&json).unwrap();
+    match back {
+        IpcResponse::FlushReport { flushed } => assert_eq!(flushed, 3),
+        other => panic!("unexpected: {:?}", other),
+    }
+}
+
+#[test]
+fn ipc_response_flush_report_zero_roundtrip() {
+    // The no-active-sessions case: the periodic flush returns 0
+    // and the IPC response must still convey that without dropping
+    // the variant.
+    let resp = IpcResponse::FlushReport { flushed: 0 };
+    let json = serde_json::to_string(&resp).unwrap();
+    let back: IpcResponse = serde_json::from_str(&json).unwrap();
+    match back {
+        IpcResponse::FlushReport { flushed } => assert_eq!(flushed, 0),
+        other => panic!("unexpected: {:?}", other),
+    }
+}
+
+#[test]
+fn ipc_request_daemon_ping_roundtrip() {
+    // DaemonPing is a unit variant (no payload) so the round trip
+    // is mostly a smoke test that the variant survives JSON
+    // tagging. A wire mismatch here would make every CLI `daemon
+    // ping` invocation deserialize to something other than
+    // `IpcRequest::DaemonPing`, which the daemon handler does not
+    // know how to answer.
+    let req = IpcRequest::DaemonPing;
+    let json = serde_json::to_string(&req).unwrap();
+    let back: IpcRequest = serde_json::from_str(&json).unwrap();
+    assert!(
+        matches!(back, IpcRequest::DaemonPing),
+        "DaemonPing did not round trip: got {:?}",
+        back
+    );
+}
+
+#[test]
+fn ipc_response_pong_roundtrip() {
+    // The Pong response carries a u64 epoch. Round trip it
+    // through JSON and confirm the daemon's start time is
+    // preserved exactly. A truncation / sign-flip would make
+    // `daemon ping --json` print a wrong start time but not fail
+    // loudly, so a focused test here is the cheap insurance.
+    let resp = IpcResponse::Pong {
+        started_at_ms: 1_700_000_000_123,
+    };
+    let json = serde_json::to_string(&resp).unwrap();
+    let back: IpcResponse = serde_json::from_str(&json).unwrap();
+    match back {
+        IpcResponse::Pong { started_at_ms } => {
+            assert_eq!(started_at_ms, 1_700_000_000_123);
+        }
+        other => panic!("unexpected: {:?}", other),
+    }
+}
+
+#[test]
+fn ipc_response_pong_zero_roundtrip() {
+    // A daemon that failed to read the system clock (or has a
+    // pre-1970 system time) would reply with started_at_ms = 0.
+    // The wire format must still preserve that without an
+    // Option, so the GUI can render a clear "unknown start
+    // time" state instead of pretending the value is healthy.
+    let resp = IpcResponse::Pong { started_at_ms: 0 };
+    let json = serde_json::to_string(&resp).unwrap();
+    let back: IpcResponse = serde_json::from_str(&json).unwrap();
+    match back {
+        IpcResponse::Pong { started_at_ms } => assert_eq!(started_at_ms, 0),
+        other => panic!("unexpected: {:?}", other),
+    }
+}
+
+#[test]
+fn ipc_request_begin_oauth_roundtrip() {
+    // The OAuth variants need to round trip so the GUI / CLI
+    // can recover the request shape after a daemon restart with
+    // the same JSON wire format. A wire mismatch would make the
+    // GUI's "Sign in with Codex" button silently fail to launch
+    // a flow because the deserialized request would no longer
+    // match the daemon's match arm.
+    let req = IpcRequest::BeginOAuth {
+        provider: ProviderType::Codex,
+        label: "work-oai".to_string(),
+    };
+    let json = serde_json::to_string(&req).unwrap();
+    let back: IpcRequest = serde_json::from_str(&json).unwrap();
+    match back {
+        IpcRequest::BeginOAuth { provider, label } => {
+            assert_eq!(provider, ProviderType::Codex);
+            assert_eq!(label, "work-oai");
+        }
+        other => panic!("unexpected: {:?}", other),
+    }
+}
+
+#[test]
+fn ipc_request_complete_oauth_roundtrip() {
+    let req = IpcRequest::CompleteOAuth {
+        state: "csrf-abc-123".to_string(),
+    };
+    let json = serde_json::to_string(&req).unwrap();
+    let back: IpcRequest = serde_json::from_str(&json).unwrap();
+    match back {
+        IpcRequest::CompleteOAuth { state } => assert_eq!(state, "csrf-abc-123"),
+        other => panic!("unexpected: {:?}", other),
+    }
+}
+
+#[test]
+fn ipc_response_oauth_started_roundtrip() {
+    let resp = IpcResponse::OAuthStarted {
+        auth_url: "https://example.com/oauth/authorize?...".to_string(),
+        state: "csrf-xyz".to_string(),
+        callback_port: 53117,
+    };
+    let json = serde_json::to_string(&resp).unwrap();
+    let back: IpcResponse = serde_json::from_str(&json).unwrap();
+    match back {
+        IpcResponse::OAuthStarted {
+            auth_url,
+            state,
+            callback_port,
+        } => {
+            assert_eq!(auth_url, "https://example.com/oauth/authorize?...");
+            assert_eq!(state, "csrf-xyz");
+            assert_eq!(callback_port, 53117);
+        }
+        other => panic!("unexpected: {:?}", other),
+    }
+}
+
+#[test]
+fn ipc_request_workspace_env_roundtrip() {
+    let workspace_id = Uuid::new_v4();
+    let mut env = std::collections::HashMap::new();
+    env.insert("NODE_ENV".to_string(), "development".to_string());
+    let req = IpcRequest::SetWorkspaceEnvVars {
+        workspace_id,
+        env: env.clone(),
+    };
+    let json = serde_json::to_string(&req).unwrap();
+    let back: IpcRequest = serde_json::from_str(&json).unwrap();
+    match back {
+        IpcRequest::SetWorkspaceEnvVars {
+            workspace_id: id,
+            env: e,
+        } => {
+            assert_eq!(id, workspace_id);
+            assert_eq!(e, env);
+        }
+        other => panic!("unexpected: {:?}", other),
+    }
+
+    let resp = IpcResponse::WorkspaceEnvVars(env.clone());
+    let json = serde_json::to_string(&resp).unwrap();
+    let back: IpcResponse = serde_json::from_str(&json).unwrap();
+    match back {
+        IpcResponse::WorkspaceEnvVars(e) => assert_eq!(e, env),
+        other => panic!("unexpected: {:?}", other),
+    }
+}
+
+#[test]
+fn ipc_request_restore_snapshot_roundtrip() {
+    let snapshot_id = Uuid::new_v4();
+    let req = IpcRequest::RestoreSnapshot { snapshot_id };
+    let json = serde_json::to_string(&req).unwrap();
+    let back: IpcRequest = serde_json::from_str(&json).unwrap();
+    match back {
+        IpcRequest::RestoreSnapshot { snapshot_id: id } => assert_eq!(id, snapshot_id),
+        other => panic!("unexpected: {:?}", other),
+    }
+}
+
+#[test]
+fn ipc_event_account_auto_switched_roundtrip() {
+    let event = IpcEvent::AccountAutoSwitched {
+        session_id: Uuid::new_v4(),
+        to_account: Uuid::new_v4(),
+        to_label: "backup-account".to_string(),
+    };
+    let json = serde_json::to_string(&event).unwrap();
+    let back: IpcEvent = serde_json::from_str(&json).unwrap();
+    match back {
+        IpcEvent::AccountAutoSwitched { to_label, .. } => {
+            assert_eq!(to_label, "backup-account");
         }
         other => panic!("unexpected: {:?}", other),
     }

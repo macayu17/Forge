@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
-use std::sync::Arc;
-use uuid::Uuid;
 use chrono::Utc;
 use serde_json::Value;
+use std::sync::Arc;
+use uuid::Uuid;
 
 use forge_shared::ipc::IpcEvent;
 use forge_shared::types::workspace::{CreateWorkspacePayload, WorkspaceConfig};
@@ -22,7 +22,10 @@ impl WorkspaceManager {
     }
 
     /// Create a new workspace.
-    pub async fn create_workspace(&self, payload: CreateWorkspacePayload) -> Result<WorkspaceConfig> {
+    pub async fn create_workspace(
+        &self,
+        payload: CreateWorkspacePayload,
+    ) -> Result<WorkspaceConfig> {
         let config = WorkspaceConfig {
             id: Uuid::new_v4(),
             name: payload.name,
@@ -39,7 +42,10 @@ impl WorkspaceManager {
             archived: false,
         };
 
-        self.db.insert_workspace(&config).await.context("Failed to insert workspace into DB")?;
+        self.db
+            .insert_workspace(&config)
+            .await
+            .context("Failed to insert workspace into DB")?;
 
         // Broadcast event
         let _ = self.event_tx.send(IpcEvent::WorkspaceUpdated {
@@ -50,7 +56,11 @@ impl WorkspaceManager {
     }
 
     /// Update an existing workspace.
-    pub async fn update_workspace(&self, id: Uuid, payload: CreateWorkspacePayload) -> Result<WorkspaceConfig> {
+    pub async fn update_workspace(
+        &self,
+        id: Uuid,
+        payload: CreateWorkspacePayload,
+    ) -> Result<WorkspaceConfig> {
         let mut config = self
             .db
             .get_workspace(id)
@@ -85,10 +95,12 @@ impl WorkspaceManager {
             let sessions = self.db.list_sessions(id).await?;
             for session in sessions {
                 let state = self.db.get_session_state(session.id).await?;
-                if let Some(state) = state {
-                    if state.status == forge_shared::types::session::SessionStatus::Running {
-                        anyhow::bail!("Cannot delete workspace: it has running sessions. Use force=true to override.");
-                    }
+                if let Some(state) = state
+                    && state.status == forge_shared::types::session::SessionStatus::Running
+                {
+                    anyhow::bail!(
+                        "Cannot delete workspace: it has running sessions. Use force=true to override."
+                    );
                 }
             }
         }

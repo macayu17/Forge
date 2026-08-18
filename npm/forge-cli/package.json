@@ -1,0 +1,38 @@
+{
+  "name": "@forge-agent/cli",
+  "version": "0.1.0",
+  "description": "FORGE CLI - thin IPC client to forge-daemon. npx @forge-agent/cli",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/forge-agent/forge.git",
+    "directory": "npm/forge-cli"
+  },
+  "homepage": "https://github.com/forge-agent/forge#readme",
+  "bugs": {
+    "url": "https://github.com/forge-agent/forge/issues"
+  },
+  "bin": {
+    "forge": "./bin/forge"
+  },
+  "optionalDependencies": {
+    "@forge-agent/cli-darwin-arm64": "0.1.0",
+    "@forge-agent/cli-darwin-x64": "0.1.0",
+    "@forge-agent/cli-linux-arm64-gnu": "0.1.0",
+    "@forge-agent/cli-linux-x64-gnu": "0.1.0",
+    "@forge-agent/cli-linux-x64-musl": "0.1.0",
+    "@forge-agent/cli-win32-arm64": "0.1.0",
+    "@forge-agent/cli-win32-x64": "0.1.0"
+  },
+  "scripts": {
+    "postinstall": "node ./install.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "darwin",
+    "linux",
+    "win32"
+  ]
+}

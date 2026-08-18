@@ -14,11 +14,20 @@ pub async fn run(renderer: &Renderer) -> Result<()> {
             let running = f
                 .session_states
                 .iter()
-                .filter(|s| matches!(s.status, forge_shared::types::session::SessionStatus::Running))
+                .filter(|s| {
+                    matches!(
+                        s.status,
+                        forge_shared::types::session::SessionStatus::Running
+                    )
+                })
                 .count();
-            renderer.write_human(format!("forge daemon: connected"))?;
+            renderer.write_human("forge daemon: connected".to_string())?;
             renderer.write_human(format!("workspaces:  {}", f.workspaces.len()))?;
-            renderer.write_human(format!("sessions:    {} ({} running)", f.sessions.len(), running))?;
+            renderer.write_human(format!(
+                "sessions:    {} ({} running)",
+                f.sessions.len(),
+                running
+            ))?;
             renderer.write_human(format!("accounts:    {}", f.accounts.len()))?;
             renderer.write_human_blank()?;
             // Also emit structured data for the --json path.

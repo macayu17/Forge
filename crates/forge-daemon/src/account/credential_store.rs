@@ -8,6 +8,12 @@ pub trait CredentialStore: Send + Sync {
 
 pub struct WindowsCredentialStore;
 
+impl Default for WindowsCredentialStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl WindowsCredentialStore {
     pub fn new() -> Self {
         Self

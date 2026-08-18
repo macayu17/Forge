@@ -7,7 +7,7 @@
 //! The e2e tests in this directory exercise the full daemon flow over IPC,
 //! including the manager's lifecycle.
 
-use portable_pty::{native_pty_system, CommandBuilder, PtySize as PortablePtySize};
+use portable_pty::{CommandBuilder, PtySize as PortablePtySize, native_pty_system};
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
@@ -157,7 +157,7 @@ fn kill_terminates_pty() {
     let pid = child.process_id();
     assert!(pid.is_some(), "child should have a pid");
 
-    let _status = child.kill().expect("kill");
+    child.kill().expect("kill");
     let _ = child.wait();
 }
 

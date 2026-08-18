@@ -1,13 +1,19 @@
 //! Command implementations grouped by subcommand.
 
+pub mod account;
 pub mod completions;
 pub mod daemon;
 pub mod doctor;
+pub mod flush;
+pub mod health;
 pub mod init;
+pub mod resources;
 pub mod sessions;
+pub mod snapshot;
 pub mod start_stop;
 pub mod status;
 pub mod switch_account;
+pub mod workspaces;
 
 use std::path::PathBuf;
 

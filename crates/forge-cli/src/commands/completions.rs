@@ -5,7 +5,7 @@ use anyhow::Result;
 
 pub async fn run(renderer: &Renderer, shell: &str) -> Result<()> {
     use clap::CommandFactory;
-    use clap_complete::{generate, Shell};
+    use clap_complete::{Shell, generate};
     let shell = match shell {
         "bash" => Shell::Bash,
         "zsh" => Shell::Zsh,

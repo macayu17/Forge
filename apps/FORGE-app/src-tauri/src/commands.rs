@@ -1,4 +1,6 @@
 use forge_shared::ipc::{AddAccountPayload, IpcRequest, IpcResponse};
+use forge_shared::ipc::transport::resolve_pipe_name;
+use forge_shared::types::provider::ProviderType;
 use forge_shared::types::session::CreateSessionPayload;
 use forge_shared::types::workspace::CreateWorkspacePayload;
 use tauri::State;
@@ -201,6 +203,67 @@ pub async fn pty_get_scrollback(
 }
 
 #[tauri::command]
+pub async fn rename_session(
+    state: State<'_, AppState>,
+    session_id: Uuid,
+    new_name: String,
+) -> Result<(), String> {
+    let resp = send_request(
+        state,
+        IpcRequest::RenameSession {
+            session_id,
+            new_name,
+        },
+    )
+    .await?;
+    unwrap_response(resp, |r| {
+        if matches!(r, IpcResponse::Success) {
+            Some(())
+        } else {
+            None
+        }
+    })
+}
+
+#[tauri::command]
+pub async fn delete_session(
+    state: State<'_, AppState>,
+    session_id: Uuid,
+) -> Result<(), String> {
+    let resp = send_request(state, IpcRequest::DeleteSession { session_id }).await?;
+    unwrap_response(resp, |r| {
+        if matches!(r, IpcResponse::Success) {
+            Some(())
+        } else {
+            None
+        }
+    })
+}
+
+#[tauri::command]
+pub async fn delete_workspace(
+    state: State<'_, AppState>,
+    workspace_id: Uuid,
+    force: bool,
+) -> Result<(), String> {
+    let resp = send_request(
+        state,
+        IpcRequest::DeleteWorkspace {
+            workspace_id,
+            force,
+        },
+    )
+    .await?;
+    unwrap_response(resp, |r| {
+        if matches!(r, IpcResponse::Success) {
+            Some(())
+        } else {
+            None
+        }
+    })
+}
+
+#[tauri::command]
 pub async fn switch_account(
     state: State<'_, AppState>,
     session_id: Uuid,
@@ -276,13 +339,124 @@ pub async fn delete_account(
         }
     })
 }
+/// Read the current application settings as a `serde_json::Value` object.
+/// The daemon stores the settings as a key/value JSON blob in the `app_settings`
+/// table; the frontend sees the whole object so it can render the form
+/// fields it knows about and ignore the rest (forward-compatible: new
+/// keys added by a future daemon version will not break an older client).
+#[tauri::command]
+pub async fn get_settings(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let resp = send_request(state, IpcRequest::GetSettings).await?;
+    unwrap_response(resp, |r| {
+        if let IpcResponse::Settings(value) = r {
+            Some(value)
+        } else {
+            None
+        }
+    })
+}
+
+/// Persist a partial settings object. The daemon merges the keys into the
+/// existing `app_settings` table (insert-or-replace per key), so a
+/// frontend can re-send its full state without worrying about clobbering
+/// keys it does not know about: the backend is authoritative for any key
+/// the frontend does not include in this call.
+#[tauri::command]
+pub async fn update_settings(
+    state: State<'_, AppState>,
+    settings: serde_json::Value,
+) -> Result<(), String> {
+    let resp = send_request(state, IpcRequest::UpdateSettings { settings }).await?;
+    match resp {
+        IpcResponse::Success => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        other => Err(format!("unexpected response to UpdateSettings: {:?}", other)),
+    }
+}
+
+
+/// Open a system browser to the OAuth `auth_url` returned by the
+/// daemon, then drive the flow to completion and return the
+/// newly-created `AccountSummary`. Used by the "Sign in with
+/// Codex" / "Sign in with Claude" buttons in the GUI.
+#[tauri::command]
+pub async fn begin_oauth(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+    provider: ProviderType,
+    label: String,
+) -> Result<serde_json::Value, String> {
+    let resp = send_request(
+        state,
+        IpcRequest::BeginOAuth {
+            provider,
+            label: label.clone(),
+        },
+    )
+    .await?;
+    match resp {
+        IpcResponse::OAuthStarted {
+            auth_url,
+            state: oauth_state,
+            callback_port,
+        } => {
+            // Open the system browser so the user can complete
+            // the sign-in. We use tauri-plugin-shell's `open`
+            // which dispatches to the OS's default browser
+            // (start, xdg-open, open). If the open fails we
+            // surface the URL to the GUI as a fallback so the
+            // user can copy-paste it manually.
+            // ponytail: shell.open is deprecated for tauri-plugin-opener,
+            // but that crate isn't in the offline cargo cache; swap when
+            // crates.io is reachable.
+            use tauri_plugin_shell::ShellExt;
+            #[allow(deprecated)]
+            if let Err(e) = app.shell().open(&auth_url, None) {
+                log::warn!("shell.open({}) failed: {}", auth_url, e);
+            }
+            Ok(serde_json::json!({
+                "auth_url": auth_url,
+                "state": oauth_state,
+                "callback_port": callback_port,
+            }))
+        }
+        IpcResponse::Error { message } => Err(message),
+        other => Err(format!("unexpected response to BeginOAuth: {:?}", other)),
+    }
+}
+
+/// Wait for an in-flight OAuth flow to complete and return the
+/// new `AccountSummary`. The GUI calls this after `begin_oauth`
+/// and after the user has finished the browser-side sign-in.
+#[tauri::command]
+pub async fn complete_oauth(
+    state: State<'_, AppState>,
+    oauth_state: String,
+) -> Result<serde_json::Value, String> {
+    let resp = send_request(state, IpcRequest::CompleteOAuth { state: oauth_state }).await?;
+    match resp {
+        IpcResponse::OAuthAccount(summary) => serde_json::to_value(summary).map_err(|e| e.to_string()),
+        IpcResponse::Error { message } => Err(message),
+        other => Err(format!("unexpected response to CompleteOAuth: {:?}", other)),
+    }
+}
+
+/// Cancel an in-flight OAuth flow. Idempotent.
+#[tauri::command]
+pub async fn cancel_oauth(state: State<'_, AppState>, oauth_state: String) -> Result<(), String> {
+    let resp = send_request(state, IpcRequest::CancelOAuth { state: oauth_state }).await?;
+    match resp {
+        IpcResponse::Success => Ok(()),
+        IpcResponse::Error { message } => Err(message),
+        other => Err(format!("unexpected response to CancelOAuth: {:?}", other)),
+    }
+}
 
 /// Probe whether a FORGE daemon is currently listening on the default
 /// named pipe. Used by the UI to show a connection-status indicator.
 #[tauri::command]
 pub async fn is_daemon_running() -> Result<bool, String> {
-    let pipe = std::env::var("FORGE_PIPE_NAME")
-        .unwrap_or_else(|_| r"\\.\pipe\forge-ipc-v1".to_string());
+    let pipe = resolve_pipe_name();
     Ok(sidecar::pipe_is_listening_public(&pipe))
 }
 
@@ -319,5 +493,163 @@ pub async fn get_layout(
         IpcResponse::Layout(v) => Ok(Some(v)),
         IpcResponse::Error { message } => Err(message),
         _ => Err("Unexpected response type from daemon".to_string()),
+    }
+}
+
+// --- Workspace env vars ---
+
+#[tauri::command]
+pub async fn get_workspace_env(
+    state: State<'_, AppState>,
+    workspace_id: Uuid,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let resp = send_request(state, IpcRequest::GetWorkspaceEnvVars { workspace_id }).await?;
+    unwrap_response(resp, |r| {
+        if let IpcResponse::WorkspaceEnvVars(env) = r {
+            Some(env)
+        } else {
+            None
+        }
+    })
+}
+
+#[tauri::command]
+pub async fn set_workspace_env(
+    state: State<'_, AppState>,
+    workspace_id: Uuid,
+    env: std::collections::HashMap<String, String>,
+) -> Result<(), String> {
+    let resp = send_request(state, IpcRequest::SetWorkspaceEnvVars { workspace_id, env }).await?;
+    unwrap_response(resp, |r| {
+        if matches!(r, IpcResponse::Success) {
+            Some(())
+        } else {
+            None
+        }
+    })
+}
+
+// --- Snapshots ---
+
+#[tauri::command]
+pub async fn create_snapshot(
+    state: State<'_, AppState>,
+    payload: forge_shared::types::snapshot::CreateSnapshotPayload,
+) -> Result<serde_json::Value, String> {
+    let resp = send_request(state, IpcRequest::CreateSnapshot(payload)).await?;
+    unwrap_response(resp, |r| {
+        if let IpcResponse::Snapshot(s) = r {
+            serde_json::to_value(s).ok()
+        } else {
+            None
+        }
+    })
+}
+
+#[tauri::command]
+pub async fn list_snapshots(
+    state: State<'_, AppState>,
+    workspace_id: Uuid,
+) -> Result<serde_json::Value, String> {
+    let resp = send_request(state, IpcRequest::ListSnapshots { workspace_id }).await?;
+    unwrap_response(resp, |r| {
+        if let IpcResponse::Snapshots(s) = r {
+            serde_json::to_value(s).ok()
+        } else {
+            None
+        }
+    })
+}
+
+#[tauri::command]
+pub async fn delete_snapshot(
+    state: State<'_, AppState>,
+    snapshot_id: Uuid,
+) -> Result<(), String> {
+    let resp = send_request(state, IpcRequest::DeleteSnapshot { snapshot_id }).await?;
+    unwrap_response(resp, |r| {
+        if matches!(r, IpcResponse::Success) {
+            Some(())
+        } else {
+            None
+        }
+    })
+}
+
+#[tauri::command]
+pub async fn restore_snapshot(
+    state: State<'_, AppState>,
+    snapshot_id: Uuid,
+) -> Result<(), String> {
+    let resp = send_request(state, IpcRequest::RestoreSnapshot { snapshot_id }).await?;
+    unwrap_response(resp, |r| {
+        if matches!(r, IpcResponse::Success) {
+            Some(())
+        } else {
+            None
+        }
+    })
+}
+
+// --- Local machine helpers (no daemon round-trip) ---
+
+#[derive(serde::Serialize)]
+pub struct DetectedCli {
+    pub name: String,
+    pub binary: String,
+    pub found: bool,
+    pub path: Option<String>,
+}
+
+/// Detect the agent CLIs on PATH (FR-OB-01). Runs locally in the
+/// Tauri process; used by the onboarding wizard.
+#[tauri::command]
+pub async fn detect_clis() -> Result<Vec<DetectedCli>, String> {
+    let which = if cfg!(windows) { "where" } else { "which" };
+    let detect = |name: &str, binary: &str| {
+        let mut cmd = std::process::Command::new(which);
+        cmd.arg(binary);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let out = cmd.output().ok();
+        let path = out
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").to_string())
+            .filter(|p| !p.is_empty());
+        DetectedCli {
+            name: name.to_string(),
+            binary: binary.to_string(),
+            found: path.is_some(),
+            path,
+        }
+    };
+    Ok(vec![
+        detect("Claude Code", "claude"),
+        detect("Codex CLI", "codex"),
+        detect("Git", "git"),
+    ])
+}
+
+/// Current git branch of a directory, or None when it is not inside
+/// a git repository. Shown in the session header (FR-GIT-03).
+#[tauri::command]
+pub async fn git_branch(path: String) -> Result<Option<String>, String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["-C", &path, "rev-parse", "--abbrev-ref", "HEAD"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    match cmd.output() {
+        Ok(o) if o.status.success() => {
+            Ok(Some(String::from_utf8_lossy(&o.stdout).trim().to_string()))
+        }
+        _ => Ok(None),
     }
 }

@@ -12,16 +12,12 @@ pub enum Renderer {
 }
 
 impl Renderer {
+    /// Emit the structured value on the `--json` path. A no-op in
+    /// human mode — every subcommand prints its own human output via
+    /// `write_human`, so printing JSON here too would duplicate it.
     pub fn write<T: Serialize>(&self, value: &T) -> anyhow::Result<()> {
-        match self {
-            Renderer::Json => {
-                println!("{}", serde_json::to_string(value)?);
-            }
-            Renderer::Human => {
-                // For --human on a structured value, fall back to pretty JSON
-                // — individual subcommands print their own tables in --human.
-                println!("{}", serde_json::to_string_pretty(value)?);
-            }
+        if matches!(self, Renderer::Json) {
+            println!("{}", serde_json::to_string(value)?);
         }
         Ok(())
     }

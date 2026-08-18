@@ -14,7 +14,12 @@ use forge_shared::types::workspace::CreateWorkspacePayload;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-async fn fresh() -> (WorkspaceManager, Database, broadcast::Sender<IpcEvent>, PathBuf) {
+async fn fresh() -> (
+    WorkspaceManager,
+    Database,
+    broadcast::Sender<IpcEvent>,
+    PathBuf,
+) {
     let mut dir = std::env::temp_dir();
     dir.push(format!("FORGE-wsmgr-itest-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -51,7 +56,11 @@ async fn create_then_get_roundtrips() {
     assert!(!ws.archived);
     assert!(ws.created_at <= ws.updated_at);
 
-    let got = mgr.get_workspace(ws.id).await.expect("get").expect("present");
+    let got = mgr
+        .get_workspace(ws.id)
+        .await
+        .expect("get")
+        .expect("present");
     assert_eq!(got.id, ws.id);
     assert_eq!(got.name, "alpha");
     let _ = std::fs::remove_dir_all(&dir);
@@ -198,7 +207,8 @@ async fn session_state_table_does_not_block_deletion_when_no_running_sessions() 
     })
     .await
     .unwrap();
-    mgr.delete_workspace(ws.id, false).await.expect("delete with stopped session");
+    mgr.delete_workspace(ws.id, false)
+        .await
+        .expect("delete with stopped session");
     let _ = std::fs::remove_dir_all(&dir);
 }
-

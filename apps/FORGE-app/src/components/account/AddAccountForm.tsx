@@ -1,134 +1,215 @@
 import React, { useState } from 'react';
 import { tauriApi } from '../../lib/tauri';
-import type { AddAccountPayload, ProviderType } from '../../types';
+import { OAuthFlowModal } from './OAuthFlowModal';
 import { pushToast } from '../toastStore';
+import type { ProviderType } from '../../types';
 
 interface AddAccountFormProps {
   onAdded: () => void;
 }
 
-const providerHints: Record<ProviderType, { label: string; placeholder: string }> = {
-  ClaudeCode: {
-    label: 'Anthropic API key (sk-ant-...)',
-    placeholder: 'sk-ant-api03-...',
+/** Auth methods each provider supports. Adding a provider here is the
+ *  only place that needs to know its auth surface. */
+const providerOptions: ReadonlyArray<{
+  id: ProviderType;
+  label: string;
+  methods: ReadonlyArray<{ id: 'api_key' | 'oauth'; label: string; hint: string }>;
+}> = [
+  {
+    id: 'ClaudeCode',
+    label: 'Claude Code',
+    methods: [
+      {
+        id: 'api_key',
+        label: 'Anthropic API key',
+        hint: 'sk-ant-… — stored in the OS keychain, never logged.',
+      },
+    ],
   },
-  Codex: {
-    label: 'OpenAI API key (sk-...)',
-    placeholder: 'sk-...',
+  {
+    id: 'Codex',
+    label: 'Codex',
+    methods: [
+      {
+        id: 'oauth',
+        label: 'Sign in with OpenAI',
+        hint: 'Opens your browser. Easiest with a ChatGPT account.',
+      },
+      {
+        id: 'api_key',
+        label: 'OpenAI API key',
+        hint: 'sk-… — stored in the OS keychain, never logged.',
+      },
+    ],
   },
-  Custom: {
-    label: 'API key',
-    placeholder: 'paste your key here',
+  {
+    id: 'Custom',
+    label: 'Custom',
+    methods: [
+      {
+        id: 'api_key',
+        label: 'API key',
+        hint: 'Stored in the OS keychain, never logged.',
+      },
+    ],
   },
-};
+];
+
+type AuthMethod = 'api_key' | 'oauth';
 
 export const AddAccountForm: React.FC<AddAccountFormProps> = ({ onAdded }) => {
+  const [provider, setProvider] = useState<ProviderType | null>(null);
+  const [method, setMethod] = useState<AuthMethod | null>(null);
   const [label, setLabel] = useState('');
-  const [provider, setProvider] = useState<ProviderType>('ClaudeCode');
   const [apiKey, setApiKey] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [revealed, setRevealed] = useState(false);
+  const [oauthOpen, setOauthOpen] = useState(false);
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const currentProvider = provider ? providerOptions.find((p) => p.id === provider) : null;
+  const currentMethod =
+    method && currentProvider ? currentProvider.methods.find((m) => m.id === method) : null;
+
+  const reset = () => {
+    setLabel('');
+    setApiKey('');
+    setError(null);
+    setRevealed(false);
+  };
+
+  const handlePickProvider = (p: ProviderType) => {
+    setProvider(p);
+    const opts = providerOptions.find((x) => x.id === p);
+    setMethod(opts?.methods[0]?.id ?? null);
+    reset();
+  };
+
+  const handleApiKeySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!label.trim()) {
-      setError('Label is required');
-      return;
-    }
-    if (!apiKey.trim()) {
-      setError('API key is required');
-      return;
-    }
+    if (!provider) return setError('Pick a provider first');
+    if (!label.trim()) return setError('Label is required');
+    if (!apiKey.trim()) return setError('API key is required');
     setSubmitting(true);
     setError(null);
     try {
-      const payload: AddAccountPayload = {
-        label: label.trim(),
-        provider,
-        api_key: apiKey.trim(),
-      };
-      await tauriApi.addAccount(payload);
-      setLabel('');
-      setApiKey('');
-      pushToast('success', `Account "${payload.label}" added`);
+      await tauriApi.addAccount({ label: label.trim(), provider, api_key: apiKey.trim() });
+      pushToast('success', `Account "${label.trim()}" added`);
+      reset();
       onAdded();
     } catch (e2) {
-      const msg = e2 instanceof Error ? e2.message : String(e2);
-      setError(msg);
-      pushToast('error', `Failed to add account: ${msg}`);
+      setError(e2 instanceof Error ? e2.message : String(e2));
     } finally {
       setSubmitting(false);
     }
   };
 
-  const hint = providerHints[provider];
+  const handleStartOauth = () => {
+    if (!provider) return setError('Pick a provider first');
+    if (!label.trim()) return setError('Label is required');
+    setError(null);
+    setOauthOpen(true);
+  };
 
   return (
-    <form
-      onSubmit={handleSubmit}
-      className="bg-[#0f0f0f] border border-gray-800 rounded p-3 space-y-2"
-    >
-      <div className="text-xs uppercase text-gray-500 font-semibold">Add account</div>
-      <div className="grid grid-cols-2 gap-2">
-        <input
-          type="text"
-          value={label}
-          onChange={(e) => setLabel(e.target.value)}
-          placeholder="Account label (e.g. work-anthropic)"
-          className="bg-[#141414] border border-gray-800 rounded px-2 py-1.5 text-sm text-gray-200 focus:outline-none focus:ring-1 focus:ring-indigo-500"
-        />
-        <div className="grid grid-cols-3 gap-1">
-          {(['ClaudeCode', 'Codex', 'Custom'] as ProviderType[]).map((p) => (
+    <div className="space-y-3">
+      <div className="label">Add account</div>
+
+      <div className="grid grid-cols-3 gap-1.5">
+        {providerOptions.map((p) => (
+          <button
+            key={p.id}
+            type="button"
+            onClick={() => handlePickProvider(p.id)}
+            className="choice text-center text-[12px]"
+            data-active={provider === p.id}
+          >
+            {p.label}
+          </button>
+        ))}
+      </div>
+
+      {currentProvider && currentProvider.methods.length > 1 && (
+        <div className="grid grid-cols-1 gap-1.5">
+          {currentProvider.methods.map((m) => (
             <button
-              key={p}
+              key={m.id}
               type="button"
-              onClick={() => setProvider(p)}
-              className={`text-xs px-2 py-1.5 rounded border ${
-                provider === p
-                  ? 'bg-indigo-500/20 border-indigo-500 text-indigo-200'
-                  : 'bg-[#141414] border-gray-800 text-gray-300 hover:border-gray-700'
-              }`}
+              onClick={() => {
+                setMethod(m.id);
+                reset();
+              }}
+              className="choice text-[12px]"
+              data-active={method === m.id}
+              title={m.hint}
             >
-              {p}
+              {m.label}
             </button>
           ))}
         </div>
-      </div>
-      <div className="flex space-x-2">
-        <input
-          type={revealed ? 'text' : 'password'}
-          value={apiKey}
-          onChange={(e) => setApiKey(e.target.value)}
-          placeholder={hint.placeholder}
-          autoComplete="off"
-          spellCheck={false}
-          className="flex-1 bg-[#141414] border border-gray-800 rounded px-2 py-1.5 text-sm text-gray-200 focus:outline-none focus:ring-1 focus:ring-indigo-500 font-mono"
-        />
-        <button
-          type="button"
-          onClick={() => setRevealed((r) => !r)}
-          className="px-2 py-1.5 text-xs text-gray-400 hover:text-gray-200"
-          title={revealed ? 'Hide key' : 'Show key'}
-        >
-          {revealed ? 'Hide' : 'Show'}
-        </button>
-      </div>
-      <div className="text-[10px] text-gray-500">
-        {hint.label} — stored in OS keychain; never logged.
-      </div>
-      {error && (
-        <div className="text-xs text-red-400 bg-red-500/10 border border-red-500/30 rounded px-2 py-1">
-          {error}
-        </div>
       )}
-      <button
-        type="submit"
-        disabled={submitting}
-        className="w-full bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 rounded py-1.5 text-sm text-white font-medium"
-      >
-        {submitting ? 'Adding...' : 'Add Account'}
-      </button>
-    </form>
+
+      {currentProvider && currentMethod && (
+        <form onSubmit={handleApiKeySubmit} className="space-y-2">
+          <input
+            type="text"
+            value={label}
+            onChange={(e) => setLabel(e.target.value)}
+            placeholder="Label (e.g. work-anthropic)"
+            className="field"
+          />
+          {method === 'api_key' && (
+            <div className="flex gap-2">
+              <input
+                type={revealed ? 'text' : 'password'}
+                value={apiKey}
+                onChange={(e) => setApiKey(e.target.value)}
+                placeholder="Paste your key"
+                autoComplete="off"
+                spellCheck={false}
+                className="field font-mono flex-1"
+              />
+              <button
+                type="button"
+                onClick={() => setRevealed((r) => !r)}
+                className="btn btn-ghost text-[12px]"
+              >
+                {revealed ? 'Hide' : 'Show'}
+              </button>
+            </div>
+          )}
+          <div className="text-[11px] text-dim">{currentMethod.hint}</div>
+          {error && <div className="error-note">{error}</div>}
+          {method === 'api_key' ? (
+            <button type="submit" disabled={submitting} className="btn btn-primary w-full">
+              {submitting ? 'Adding…' : 'Add account'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleStartOauth}
+              disabled={!label.trim()}
+              className="btn btn-primary w-full"
+            >
+              Sign in with browser
+            </button>
+          )}
+        </form>
+      )}
+
+      {provider && oauthOpen && (
+        <OAuthFlowModal
+          isOpen={oauthOpen}
+          onClose={() => setOauthOpen(false)}
+          onSuccess={() => {
+            setOauthOpen(false);
+            reset();
+            onAdded();
+          }}
+          provider={provider}
+          defaultLabel={label.trim() || 'oauth-account'}
+        />
+      )}
+    </div>
   );
 };

@@ -10,19 +10,22 @@
 //!   inside the platform app-data dir so the Tauri webview console is
 //!   not flooded with daemon logs.
 //! - The child is registered with Tauri's on_window_event close handler
-//!   so the daemon is killed when the user closes the window. (Killing
+//!   so the daemon is killed when the user quits from the tray. (Killing
 //!   the parent process is the fallback.)
-//!
-//! This is Windows-only for MVP. macOS/Linux paths are marked TODO.
 
+use forge_shared::ipc::transport::resolve_pipe_name;
 use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 
-const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\forge-ipc-v1";
 const SIDECAR_LOG_NAME: &str = "daemon-sidecar.log";
+
+#[cfg(windows)]
+const DAEMON_BINARY_NAME: &str = "forge-daemon.exe";
+#[cfg(not(windows))]
+const DAEMON_BINARY_NAME: &str = "forge-daemon";
 
 /// The state of the sidecar process. Held by `AppState`.
 pub struct SidecarState {
@@ -55,14 +58,14 @@ impl Drop for SidecarState {
     }
 }
 
-/// Resolve the path to `forge-daemon.exe` for the sidecar.
+/// Resolve the path to the `forge-daemon` binary for the sidecar.
 ///
 /// Search order:
 /// 1. `FORGE_DAEMON_BIN` env var (explicit override)
-/// 2. `<exe_dir>/forge-daemon.exe` (production: bundled next to the
+/// 2. `<exe_dir>/forge-daemon(.exe)` (production: bundled next to the
 ///    Tauri exe)
-/// 3. `target/debug/forge-daemon.exe` (dev: workspace target)
-/// 4. `target/release/forge-daemon.exe` (dev release builds)
+/// 3. `target/debug/forge-daemon(.exe)` (dev: workspace target)
+/// 4. `target/release/forge-daemon(.exe)` (dev release builds)
 pub fn resolve_daemon_binary() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("FORGE_DAEMON_BIN") {
         let path = PathBuf::from(p);
@@ -74,7 +77,7 @@ pub fn resolve_daemon_binary() -> Option<PathBuf> {
     // The Tauri app exe directory
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
-            let candidate = parent.join("forge-daemon.exe");
+            let candidate = parent.join(DAEMON_BINARY_NAME);
             if candidate.exists() {
                 return Some(candidate);
             }
@@ -85,14 +88,14 @@ pub fn resolve_daemon_binary() -> Option<PathBuf> {
                 let candidate = ancestor
                     .join("target")
                     .join("debug")
-                    .join("forge-daemon.exe");
+                    .join(DAEMON_BINARY_NAME);
                 if candidate.exists() {
                     return Some(candidate);
                 }
                 let candidate = ancestor
                     .join("target")
                     .join("release")
-                    .join("forge-daemon.exe");
+                    .join(DAEMON_BINARY_NAME);
                 if candidate.exists() {
                     return Some(candidate);
                 }
@@ -123,7 +126,8 @@ pub fn try_spawn() -> io::Result<Option<Child>> {
 
     // If the pipe is already reachable, another FORGE app or external
     // daemon is running. Skip the sidecar and let the IPC client attach.
-    if pipe_is_listening_public(DEFAULT_PIPE_NAME) {
+    let pipe_name = resolve_pipe_name();
+    if pipe_is_listening_public(&pipe_name) {
         log::info!("named pipe already in use; skipping sidecar");
         return Ok(None);
     }
@@ -144,7 +148,7 @@ pub fn try_spawn() -> io::Result<Option<Child>> {
         )
         .env(
             "FORGE_PIPE_NAME",
-            std::env::var("FORGE_PIPE_NAME").unwrap_or_else(|_| DEFAULT_PIPE_NAME.to_string()),
+            pipe_name,
         )
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file.try_clone()?))
@@ -166,7 +170,6 @@ pub fn try_spawn() -> io::Result<Option<Child>> {
 /// Best-effort check whether the named pipe is currently being listened
 /// on by another process. Uses a short connect timeout.
 pub fn pipe_is_listening_public(pipe_name: &str) -> bool {
-    // The daemon is on Windows; on other platforms this is a no-op.
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -180,8 +183,30 @@ pub fn pipe_is_listening_public(pipe_name: &str) -> bool {
     }
     #[cfg(not(windows))]
     {
-        // TODO: macOS/Linux pipe check (uses Unix domain sockets)
-        let _ = pipe_name;
-        false
+        std::os::unix::net::UnixStream::connect(pipe_name).is_ok()
     }
+}
+
+/// Wait until the named pipe is reachable, or `timeout` elapses.
+///
+/// The daemon's startup includes SQLite migrations and DB warmup, which
+/// routinely takes 3-10s on a real machine; a fixed `sleep(300ms)` is not
+/// enough. The previous version of the sidecar raced the connect attempt
+/// and the user saw "Daemon disconnected" on the first run. This polls
+/// `pipe_is_listening_public` until the pipe is up, with a generous
+/// fallback timeout. Returns the elapsed time in millis.
+pub fn wait_for_pipe_listening(pipe_name: &str, timeout: std::time::Duration) -> Option<u128> {
+    let start = std::time::Instant::now();
+    let mut elapsed = std::time::Duration::from_millis(0);
+    // Poll every 150ms; matches the CLI `forge daemon start` cadence
+    // (40 * 150ms = 6s) but with a longer ceiling for slow first-runs.
+    let poll = std::time::Duration::from_millis(150);
+    while elapsed < timeout {
+        if pipe_is_listening_public(pipe_name) {
+            return Some(start.elapsed().as_millis());
+        }
+        std::thread::sleep(poll);
+        elapsed = start.elapsed();
+    }
+    None
 }

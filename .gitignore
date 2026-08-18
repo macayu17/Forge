@@ -4,10 +4,10 @@ target/
 Cargo.lock.bak
 
 # Tauri / GUI build artifacts
-apps/forge-app/dist/
-apps/forge-app/src-tauri/target/
-apps/forge-app/src-tauri/Cargo.lock
-apps/forge-app/src-tauri/gen/
+apps/FORGE-app/dist/
+apps/FORGE-app/src-tauri/target/
+apps/FORGE-app/src-tauri/Cargo.lock
+apps/FORGE-app/src-tauri/gen/
 
 # Node / Vite / npm
 node_modules/

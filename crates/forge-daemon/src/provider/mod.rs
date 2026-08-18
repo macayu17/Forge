@@ -1,12 +1,12 @@
 pub mod claude_code;
 pub mod codex;
 
-use std::collections::HashMap;
-use std::path::PathBuf;
 use forge_shared::types::{
-    provider::{ProviderType, TokenUsagePattern, CredentialInjection},
+    provider::{CredentialInjection, ProviderType, TokenUsagePattern},
     session::SessionConfig,
 };
+use std::collections::HashMap;
+use std::path::PathBuf;
 
 pub trait AgentProvider: Send + Sync {
     fn name(&self) -> &str;
@@ -25,7 +25,10 @@ pub trait AgentProvider: Send + Sync {
 
 pub fn create_provider_registry() -> HashMap<ProviderType, Box<dyn AgentProvider>> {
     let mut registry: HashMap<ProviderType, Box<dyn AgentProvider>> = HashMap::new();
-    registry.insert(ProviderType::ClaudeCode, Box::new(claude_code::ClaudeCodeProvider));
+    registry.insert(
+        ProviderType::ClaudeCode,
+        Box::new(claude_code::ClaudeCodeProvider),
+    );
     registry.insert(ProviderType::Codex, Box::new(codex::CodexProvider));
     registry
 }

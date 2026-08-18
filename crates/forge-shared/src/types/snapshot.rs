@@ -9,17 +9,12 @@ use uuid::Uuid;
 /// column; today the only supported variant is `git_stash`, which means
 /// the snapshot is stored as a git stash entry inside the workspace's
 /// root directory. Future variants may include `tarball` or `full`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SnapshotType {
+    #[default]
     GitStash,
     Tarball,
     Full,
-}
-
-impl Default for SnapshotType {
-    fn default() -> Self {
-        SnapshotType::GitStash
-    }
 }
 
 impl std::fmt::Display for SnapshotType {

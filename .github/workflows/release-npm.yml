@@ -1,0 +1,178 @@
+name: release-npm
+
+# Phase 8 packaging pipeline. Triggered:
+#  - manually via workflow_dispatch (for ad-hoc cuts and dry runs)
+#  - on a tag push of the form `v*` (so a `git tag v1.2.3 && git push --tags`
+#    produces a real release).
+#
+# The job is split into two stages so a broken publish does not require
+# re-running the 14-target cross compile (~15 min on a hosted runner).
+#
+# Stage 1 (build): compile forge-cli and forge-tui on native OS
+# runners for the 7 platform triples, copy the resulting binaries
+# into the matching `npm/platforms/forge-*/bin/` directories, and
+# upload the result as workflow artifacts.
+#
+# Stage 2 (publish): download the artifact, then run
+# `scripts/publish-npm.sh` against the npm registry. Uses
+# GitHub OIDC trusted publishing via `id-token: write` so we do
+# not have to manage a long-lived NODE_AUTH_TOKEN secret. The npm
+# trust policy for `@forge-agent/cli`, `@forge-agent/tui`, and the
+# 14 platform packages must be configured at publish time on
+# https://www.npmjs.com/ to allow this workflow.
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+  # Reusable: other workflows can call this one with `uses:`.
+  workflow_call:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  build:
+    name: build-platform-binaries (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            os: ubuntu-latest
+            targets: x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-gnu
+            builder: cross
+          - name: windows
+            os: windows-latest
+            targets: x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+            builder: cargo
+          - name: macos
+            os: macos-latest
+            targets: x86_64-apple-darwin aarch64-apple-darwin
+            builder: cargo
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: install-rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: install-cross
+        if: matrix.builder == 'cross'
+        run: cargo install cross --git https://github.com/cross-rs/cross
+
+      - name: cache-target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "target/dist -> target/dist"
+
+      - name: build-and-stage
+        shell: bash
+        env:
+          # cross handles the macOS / Windows targets on a Linux
+          # runner. Setting CROSS_CONTAINER_ENGINE=podman lets users
+          # swap docker for podman without editing the script.
+          CROSS_CONTAINER_ENGINE: docker
+          CARGO_BUILDER: ${{ matrix.builder }}
+          TARGETS: ${{ matrix.targets }}
+        run: bash scripts/build-npm-packages.sh
+
+      - name: verify-binaries
+        shell: bash
+        # Walk every platform package and confirm the binary is a
+        # non-empty file with the right extension. Catches a missed
+        # cross build or a misnamed binary.
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          set -e
+          bad=0
+          for target in $TARGETS; do
+            case "$target" in
+              x86_64-pc-windows-msvc) label=win32-x64; ext=.exe ;;
+              aarch64-pc-windows-msvc) label=win32-arm64; ext=.exe ;;
+              x86_64-apple-darwin) label=darwin-x64; ext= ;;
+              aarch64-apple-darwin) label=darwin-arm64; ext= ;;
+              x86_64-unknown-linux-gnu) label=linux-x64-gnu; ext= ;;
+              x86_64-unknown-linux-musl) label=linux-x64-musl; ext= ;;
+              aarch64-unknown-linux-gnu) label=linux-arm64-gnu; ext= ;;
+              *) echo "unknown target: $target"; exit 2 ;;
+            esac
+            for spec in "cli:forge" "tui:forge-tui"; do
+              scope="${spec%%:*}"
+              bin_name="${spec#*:}"
+              bin="npm/platforms/forge-${scope}-${label}/bin/${bin_name}${ext}"
+              if [[ ! -f "$bin" ]]; then
+                echo "MISSING: $bin"
+                bad=$((bad+1))
+                continue
+              fi
+              size=$(stat -c%s "$bin")
+              if [[ "$size" -lt 100000 ]]; then
+                echo "TOO SMALL: $bin ($size bytes)"
+                bad=$((bad+1))
+                continue
+              fi
+              echo "OK: $bin ($size bytes)"
+            done
+          done
+          if [[ "$bad" -gt 0 ]]; then exit 1; fi
+
+      - name: upload-artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-platform-binaries-${{ matrix.name }}
+          path: |
+            npm/forge-cli/package.json
+            npm/forge-tui/package.json
+            npm/platforms/forge-*/package.json
+            npm/platforms/forge-*/bin/forge*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: publish-to-npm
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Only run on real tag pushes or manual triggers. The
+    # workflow_call reuser must opt in by setting this secret.
+    if: >-
+      github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'workflow_call'
+    environment: npm-publish
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: install-node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: download-artifact
+        uses: actions/download-artifact@v4
+        with:
+          pattern: npm-platform-binaries-*
+          path: .
+          merge-multiple: true
+
+      - name: install
+        run: npm ci --omit=dev --workspaces=false || true
+
+      - name: publish
+        # No NPM_TOKEN env var: the workflow authenticates via OIDC
+        # because of `id-token: write` above. npm 11+ picks this up
+        # automatically when `registry-url` is set on
+        # actions/setup-node. If you need a fallback for older npm
+        # versions, add a `NPM_CONFIG_TOKEN` env here sourced from
+        # a repo secret and remove the OIDC trust policy.
+        env:
+          TAG: ${{ github.event_name == 'push' && 'latest' || 'beta' }}
+        run: scripts/publish-npm.sh --tag "$TAG"

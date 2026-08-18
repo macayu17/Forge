@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use chrono::Utc;
-use forge_daemon::account::credential_store::CredentialStore;
 use forge_daemon::account::AccountManager;
+use forge_daemon::account::credential_store::CredentialStore;
 use forge_daemon::db::Database;
 use forge_daemon::pty::PtyManager;
 use forge_daemon::session::SessionManager;
@@ -178,9 +178,15 @@ async fn list_sessions_filters_by_workspace() {
     let (sm, wsmgr, _db, dir, _tx) = fresh().await;
     let ws_a = wsmgr.create_workspace(ws_payload("a")).await.unwrap();
     let ws_b = wsmgr.create_workspace(ws_payload("b")).await.unwrap();
-    sm.create_session(session_payload(ws_a.id, "a1")).await.unwrap();
-    sm.create_session(session_payload(ws_a.id, "a2")).await.unwrap();
-    sm.create_session(session_payload(ws_b.id, "b1")).await.unwrap();
+    sm.create_session(session_payload(ws_a.id, "a1"))
+        .await
+        .unwrap();
+    sm.create_session(session_payload(ws_a.id, "a2"))
+        .await
+        .unwrap();
+    sm.create_session(session_payload(ws_b.id, "b1"))
+        .await
+        .unwrap();
 
     let a = sm.list_sessions(ws_a.id).await;
     let b = sm.list_sessions(ws_b.id).await;
@@ -224,6 +230,57 @@ async fn rename_unknown_session_is_a_no_op() {
     let (sm, _wsmgr, _db, dir, _tx) = fresh().await;
     let res = sm.rename_session(Uuid::new_v4(), "x".to_string()).await;
     assert!(res.is_ok(), "rename of unknown id should be a silent no-op");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn delete_session_removes_db_row_state_and_memory() {
+    let (sm, wsmgr, db, dir, _tx) = fresh().await;
+    let ws = wsmgr.create_workspace(ws_payload("w")).await.unwrap();
+    let cfg = sm
+        .create_session(session_payload(ws.id, "doomed"))
+        .await
+        .unwrap();
+
+    sm.delete_session(cfg.id).await.expect("delete");
+
+    assert!(db.get_session(cfg.id).await.unwrap().is_none());
+    assert!(
+        db.get_session_state(cfg.id).await.unwrap().is_none(),
+        "session_states row should cascade on delete"
+    );
+    assert!(sm.get_session_state(cfg.id).await.is_none());
+    assert!(sm.list_sessions(ws.id).await.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn delete_unknown_session_errors() {
+    let (sm, _wsmgr, _db, dir, _tx) = fresh().await;
+    let res = sm.delete_session(Uuid::new_v4()).await;
+    assert!(res.is_err(), "deleting an unknown session should error");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn remove_workspace_sessions_clears_in_memory_entries() {
+    let (sm, wsmgr, _db, dir, _tx) = fresh().await;
+    let ws_a = wsmgr.create_workspace(ws_payload("a")).await.unwrap();
+    let ws_b = wsmgr.create_workspace(ws_payload("b")).await.unwrap();
+    sm.create_session(session_payload(ws_a.id, "a1"))
+        .await
+        .unwrap();
+    let keep = sm
+        .create_session(session_payload(ws_b.id, "b1"))
+        .await
+        .unwrap();
+
+    sm.remove_workspace_sessions(ws_a.id).await;
+
+    assert!(sm.list_sessions(ws_a.id).await.is_empty());
+    let b = sm.list_sessions(ws_b.id).await;
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0].id, keep.id);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -314,19 +371,35 @@ async fn load_from_db_recovers_existing_sessions_as_stopped() {
     // Fresh SessionManager that loads from the same db.
     struct EmptyStore;
     impl CredentialStore for EmptyStore {
-        fn set(&self, _: &str, _: &str, _: &str) -> Result<()> { Ok(()) }
-        fn get(&self, _: &str, _: &str) -> Result<Option<String>> { Ok(None) }
-        fn delete(&self, _: &str, _: &str) -> Result<()> { Ok(()) }
+        fn set(&self, _: &str, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn get(&self, _: &str, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn delete(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
     }
     let (tx, _rx) = broadcast::channel(16);
     let pty = Arc::new(PtyManager::new());
     let amgr = Arc::new(AccountManager::new(Arc::clone(&db), Box::new(EmptyStore)));
-    let sm = SessionManager::new(Arc::clone(&db), pty, amgr, tx, std::env::temp_dir().join(format!("forge-smoke-{}", Uuid::new_v4())));
+    let sm = SessionManager::new(
+        Arc::clone(&db),
+        pty,
+        amgr,
+        tx,
+        std::env::temp_dir().join(format!("forge-smoke-{}", Uuid::new_v4())),
+    );
     sm.load_from_db().await.expect("load_from_db");
 
     // Running → Stopped transition should have happened.
     let st = sm.get_session_state(s.id).await.expect("state after load");
-    assert_eq!(st.status, SessionStatus::Stopped, "session should be marked Stopped after daemon restart");
+    assert_eq!(
+        st.status,
+        SessionStatus::Stopped,
+        "session should be marked Stopped after daemon restart"
+    );
     assert!(st.pid.is_none(), "pid should be cleared on restart");
     assert!(st.pty_id.is_none(), "pty_id should be cleared on restart");
 
@@ -348,5 +421,97 @@ async fn flush_active_scrollback_is_a_noop_when_no_active_sessions() {
         !scrollback_dir.exists(),
         "scrollback dir must not be created when there are no active sessions"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Set up a throwaway git repo with one committed file. Returns the
+/// repo dir, or None when git is unavailable on this machine (the
+/// worktree tests are skipped in that case).
+fn init_test_repo() -> Option<PathBuf> {
+    let ok = std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !ok {
+        return None;
+    }
+    let dir = std::env::temp_dir().join(format!("FORGE-wt-repo-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "forge-test@example.com"]);
+    git(&["config", "user.name", "forge-test"]);
+    std::fs::write(dir.join("README.md"), "hello forge\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+    Some(dir)
+}
+
+#[tokio::test]
+async fn worktree_session_creates_and_removes_worktree() {
+    let Some(repo) = init_test_repo() else {
+        eprintln!("git not available; skipping worktree test");
+        return;
+    };
+    let (sm, wsmgr, _db, dir, _tx) = fresh().await;
+    let mut wsp = ws_payload("wt");
+    wsp.root_directory = repo.to_string_lossy().to_string();
+    let ws = wsmgr.create_workspace(wsp).await.unwrap();
+
+    let mut payload = session_payload(ws.id, "wt-session");
+    payload.git_worktree = Some("forge/wt-test".to_string());
+    let cfg = sm.create_session(payload).await.expect("create session");
+
+    // The session works out of the worktree, not the repo root.
+    let wt_dir = PathBuf::from(&cfg.working_directory);
+    assert_ne!(wt_dir, repo, "working dir should be the worktree");
+    assert!(wt_dir.exists(), "worktree dir should exist");
+    assert!(
+        wt_dir.join("README.md").exists(),
+        "worktree should contain the committed file"
+    );
+
+    // Deleting the session tears the worktree down.
+    sm.delete_session(cfg.id).await.expect("delete session");
+    assert!(!wt_dir.exists(), "worktree dir should be removed");
+
+    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn worktree_in_non_git_workspace_errors() {
+    if init_test_repo().is_none() {
+        eprintln!("git not available; skipping worktree test");
+        return;
+    }
+    let (sm, wsmgr, _db, dir, _tx) = fresh().await;
+    // Workspace root exists but is not a git repository.
+    let plain = std::env::temp_dir().join(format!("FORGE-wt-plain-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&plain).unwrap();
+    let mut wsp = ws_payload("plain");
+    wsp.root_directory = plain.to_string_lossy().to_string();
+    let ws = wsmgr.create_workspace(wsp).await.unwrap();
+
+    let mut payload = session_payload(ws.id, "no-repo");
+    payload.git_worktree = Some("some-branch".to_string());
+    let res = sm.create_session(payload).await;
+    assert!(res.is_err(), "worktree in non-git workspace should error");
+
+    let _ = std::fs::remove_dir_all(&plain);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -9,122 +9,25 @@
 //   - GetSettings / UpdateSettings
 //   - DeleteWorkspace on a real workspace
 //
-// Each test spawns its own daemon with a unique named pipe and a unique temp
-// data dir, so the suite is safe to run in parallel.
+// Each test spawns its own daemon with a unique IPC address (named pipe on
+// Windows, Unix domain socket on macOS / Linux) and a unique temp data dir,
+// so the suite is safe to run in parallel.
 
-use forge_shared::ipc::{
-    AddAccountPayload, IpcMessage, IpcMessageBody, IpcRequest, IpcResponse,
-};
+#[path = "common/mod.rs"]
+mod common;
+
+use forge_shared::ipc::{AddAccountPayload, IpcRequest, IpcResponse};
 use forge_shared::types::provider::ProviderType;
-
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::windows::named_pipe::ClientOptions;
 use tokio::time::sleep;
 use uuid::Uuid;
 
-static PIPE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn unique_pipe_name() -> String {
-    let n = PIPE_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let id = Uuid::new_v4();
-    format!(r"\\.\pipe\forge-ipc-ipcsmoke-{}-{}", id, n)
-}
-
-fn locate_daemon() -> PathBuf {
-    let bin = if cfg!(windows) { "forge-daemon.exe" } else { "forge-daemon" };
-    let cwd = std::env::current_dir().expect("cwd");
-    let candidates = [
-        cwd.join("target").join("debug").join(bin),
-        cwd.parent()
-            .and_then(|p| p.parent())
-            .map(|p| p.join("target").join("debug").join(bin))
-            .unwrap_or_else(|| cwd.clone()),
-        cwd.parent()
-            .map(|p| p.join("target").join("debug").join(bin))
-            .unwrap_or_else(|| cwd.clone()),
-    ];
-    candidates
-        .into_iter()
-        .find(|p| p.exists())
-        .expect("forge-daemon binary not found; run `cargo build -p forge-daemon` first")
-}
-
-fn data_dir() -> PathBuf {
-    let mut p = std::env::temp_dir();
-    p.push(format!("FORGE-ipcsmoke-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&p).expect("create data dir");
-    p
-}
-
-async fn wait_for_pipe(name: &str) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if let Ok(s) = ClientOptions::new().open(name) {
-            drop(s);
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!("daemon did not open the pipe within 20s");
-        }
-        sleep(Duration::from_millis(150)).await;
-    }
-}
-
-struct DaemonHandle {
-    child: Option<Child>,
-    _data_dir: PathBuf,
-}
-
-impl Drop for DaemonHandle {
-    fn drop(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-        let _ = std::fs::remove_dir_all(&self._data_dir);
-    }
-}
-
-fn spawn_daemon(pipe_name: &str) -> DaemonHandle {
-    let bin = locate_daemon();
-    let dir = data_dir();
-    let child = Command::new(&bin)
-        .env("FORGE_DATA_DIR", &dir)
-        .env("FORGE_PIPE_NAME", pipe_name)
-        .env("RUST_LOG", "info,forge_daemon=warn")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn daemon");
-    DaemonHandle { child: Some(child), _data_dir: dir }
-}
-
-/// Open a fresh pipe, send one request, then read lines until a Response
-/// matching `pred` is observed or the deadline elapses. Returns true on match.
-async fn exchange<F: Fn(&IpcResponse) -> bool>(
-    pipe_name: &str,
-    req: IpcRequest,
-    pred: F,
-) -> bool {
-    // Retry the open briefly to ride out transient
-    // ERROR_PIPE_BUSY while the previous server-side instance is
-    // being torn down.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let stream = loop {
-        match ClientOptions::new().open(pipe_name) {
-            Ok(s) => break s,
-            Err(e) => {
-                if Instant::now() >= deadline {
-                    panic!("connect pipe: {}", e);
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
-    };
+/// Send one request and read lines until a Response matching `pred` is
+/// observed or the deadline elapses. Returns true on match. Cross-platform
+/// helper built on top of the shared IPC stream.
+async fn exchange<F: Fn(&IpcResponse) -> bool>(pipe_name: &str, req: IpcRequest, pred: F) -> bool {
+    let stream = common::open_with_retry(pipe_name).await;
     let (reader, mut writer) = tokio::io::split(stream);
     let mut buf = BufReader::new(reader);
 
@@ -138,8 +41,8 @@ async fn exchange<F: Fn(&IpcResponse) -> bool>(
         .await
         .expect("write");
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
         let mut line = String::new();
         let n = tokio::time::timeout(Duration::from_millis(800), buf.read_line(&mut line))
             .await
@@ -149,22 +52,23 @@ async fn exchange<F: Fn(&IpcResponse) -> bool>(
         if n == 0 {
             continue;
         }
-        if let Ok(parsed) = serde_json::from_str::<IpcMessage>(&line) {
-            if let IpcMessageBody::Response(resp) = parsed.body {
-                if pred(&resp) {
-                    return true;
-                }
-            }
+        if let Ok(parsed) = serde_json::from_str::<IpcMessage>(&line)
+            && let IpcMessageBody::Response(resp) = parsed.body
+            && pred(&resp)
+        {
+            return true;
         }
     }
     false
 }
 
+use forge_shared::ipc::{IpcMessage, IpcMessageBody};
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn list_accounts_starts_empty() {
-    let pipe = unique_pipe_name();
-    let _daemon = spawn_daemon(&pipe);
-    wait_for_pipe(&pipe).await;
+    let pipe = common::unique_addr();
+    let _daemon = common::DaemonHandle::spawn(&pipe);
+    common::wait_for_addr(&pipe).await;
     sleep(Duration::from_millis(300)).await;
 
     let ok = exchange(&pipe, IpcRequest::ListAccounts, |r| {
@@ -176,30 +80,37 @@ async fn list_accounts_starts_empty() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn start_session_unknown_id_errors() {
-    let pipe = unique_pipe_name();
-    let _daemon = spawn_daemon(&pipe);
-    wait_for_pipe(&pipe).await;
+    let pipe = common::unique_addr();
+    let _daemon = common::DaemonHandle::spawn(&pipe);
+    common::wait_for_addr(&pipe).await;
     sleep(Duration::from_millis(300)).await;
 
     let ok = exchange(
         &pipe,
-        IpcRequest::StartSession { session_id: Uuid::new_v4() },
+        IpcRequest::StartSession {
+            session_id: Uuid::new_v4(),
+        },
         |r| matches!(r, IpcResponse::Error { .. }),
     )
     .await;
-    assert!(ok, "expected Error response from StartSession on unknown id");
+    assert!(
+        ok,
+        "expected Error response from StartSession on unknown id"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stop_session_unknown_id_errors() {
-    let pipe = unique_pipe_name();
-    let _daemon = spawn_daemon(&pipe);
-    wait_for_pipe(&pipe).await;
+    let pipe = common::unique_addr();
+    let _daemon = common::DaemonHandle::spawn(&pipe);
+    common::wait_for_addr(&pipe).await;
     sleep(Duration::from_millis(300)).await;
 
     let ok = exchange(
         &pipe,
-        IpcRequest::StopSession { session_id: Uuid::new_v4() },
+        IpcRequest::StopSession {
+            session_id: Uuid::new_v4(),
+        },
         |r| matches!(r, IpcResponse::Error { .. }),
     )
     .await;
@@ -208,25 +119,30 @@ async fn stop_session_unknown_id_errors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restart_session_unknown_id_errors() {
-    let pipe = unique_pipe_name();
-    let _daemon = spawn_daemon(&pipe);
-    wait_for_pipe(&pipe).await;
+    let pipe = common::unique_addr();
+    let _daemon = common::DaemonHandle::spawn(&pipe);
+    common::wait_for_addr(&pipe).await;
     sleep(Duration::from_millis(300)).await;
 
     let ok = exchange(
         &pipe,
-        IpcRequest::RestartSession { session_id: Uuid::new_v4() },
+        IpcRequest::RestartSession {
+            session_id: Uuid::new_v4(),
+        },
         |r| matches!(r, IpcResponse::Error { .. }),
     )
     .await;
-    assert!(ok, "expected Error response from RestartSession on unknown id");
+    assert!(
+        ok,
+        "expected Error response from RestartSession on unknown id"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn switch_account_unknown_id_errors() {
-    let pipe = unique_pipe_name();
-    let _daemon = spawn_daemon(&pipe);
-    wait_for_pipe(&pipe).await;
+    let pipe = common::unique_addr();
+    let _daemon = common::DaemonHandle::spawn(&pipe);
+    common::wait_for_addr(&pipe).await;
     sleep(Duration::from_millis(300)).await;
 
     let ok = exchange(
@@ -238,7 +154,10 @@ async fn switch_account_unknown_id_errors() {
         |r| matches!(r, IpcResponse::Error { .. }),
     )
     .await;
-    assert!(ok, "expected Error response from SwitchAccount on unknown id");
+    assert!(
+        ok,
+        "expected Error response from SwitchAccount on unknown id"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -247,9 +166,9 @@ async fn rename_session_unknown_id_is_silent() {
     // (Success response), not an error. This is the contract the GUI relies on
     // so it can optimistically push a rename even after a session was deleted
     // in another pane.
-    let pipe = unique_pipe_name();
-    let _daemon = spawn_daemon(&pipe);
-    wait_for_pipe(&pipe).await;
+    let pipe = common::unique_addr();
+    let _daemon = common::DaemonHandle::spawn(&pipe);
+    common::wait_for_addr(&pipe).await;
     sleep(Duration::from_millis(300)).await;
 
     let ok = exchange(
@@ -261,14 +180,17 @@ async fn rename_session_unknown_id_is_silent() {
         |r| matches!(r, IpcResponse::Success),
     )
     .await;
-    assert!(ok, "expected Success response from RenameSession on unknown id");
+    assert!(
+        ok,
+        "expected Success response from RenameSession on unknown id"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pty_write_unknown_id_errors() {
-    let pipe = unique_pipe_name();
-    let _daemon = spawn_daemon(&pipe);
-    wait_for_pipe(&pipe).await;
+    let pipe = common::unique_addr();
+    let _daemon = common::DaemonHandle::spawn(&pipe);
+    common::wait_for_addr(&pipe).await;
     sleep(Duration::from_millis(300)).await;
 
     let ok = exchange(
@@ -285,9 +207,9 @@ async fn pty_write_unknown_id_errors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pty_resize_unknown_id_errors() {
-    let pipe = unique_pipe_name();
-    let _daemon = spawn_daemon(&pipe);
-    wait_for_pipe(&pipe).await;
+    let pipe = common::unique_addr();
+    let _daemon = common::DaemonHandle::spawn(&pipe);
+    common::wait_for_addr(&pipe).await;
     sleep(Duration::from_millis(300)).await;
 
     let ok = exchange(
@@ -305,9 +227,9 @@ async fn pty_resize_unknown_id_errors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pty_get_scrollback_unknown_id_errors() {
-    let pipe = unique_pipe_name();
-    let _daemon = spawn_daemon(&pipe);
-    wait_for_pipe(&pipe).await;
+    let pipe = common::unique_addr();
+    let _daemon = common::DaemonHandle::spawn(&pipe);
+    common::wait_for_addr(&pipe).await;
     sleep(Duration::from_millis(300)).await;
 
     let ok = exchange(
@@ -318,14 +240,17 @@ async fn pty_get_scrollback_unknown_id_errors() {
         |r| matches!(r, IpcResponse::Error { .. }),
     )
     .await;
-    assert!(ok, "expected Error response from PtyGetScrollback on unknown pty");
+    assert!(
+        ok,
+        "expected Error response from PtyGetScrollback on unknown pty"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gui_attach_succeeds() {
-    let pipe = unique_pipe_name();
-    let _daemon = spawn_daemon(&pipe);
-    wait_for_pipe(&pipe).await;
+    let pipe = common::unique_addr();
+    let _daemon = common::DaemonHandle::spawn(&pipe);
+    common::wait_for_addr(&pipe).await;
     sleep(Duration::from_millis(300)).await;
 
     // GuiAttach is handled as a no-op in the current IPC server; the daemon
@@ -338,9 +263,9 @@ async fn gui_attach_succeeds() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gui_detach_succeeds() {
-    let pipe = unique_pipe_name();
-    let _daemon = spawn_daemon(&pipe);
-    wait_for_pipe(&pipe).await;
+    let pipe = common::unique_addr();
+    let _daemon = common::DaemonHandle::spawn(&pipe);
+    common::wait_for_addr(&pipe).await;
     sleep(Duration::from_millis(300)).await;
 
     let ok = exchange(&pipe, IpcRequest::GuiDetach, |_| true).await;
@@ -349,9 +274,9 @@ async fn gui_detach_succeeds() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn get_settings_returns_object() {
-    let pipe = unique_pipe_name();
-    let _daemon = spawn_daemon(&pipe);
-    wait_for_pipe(&pipe).await;
+    let pipe = common::unique_addr();
+    let _daemon = common::DaemonHandle::spawn(&pipe);
+    common::wait_for_addr(&pipe).await;
     sleep(Duration::from_millis(300)).await;
 
     let ok = exchange(&pipe, IpcRequest::GetSettings, |r| {
@@ -363,9 +288,9 @@ async fn get_settings_returns_object() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn update_settings_succeeds() {
-    let pipe = unique_pipe_name();
-    let _daemon = spawn_daemon(&pipe);
-    wait_for_pipe(&pipe).await;
+    let pipe = common::unique_addr();
+    let _daemon = common::DaemonHandle::spawn(&pipe);
+    common::wait_for_addr(&pipe).await;
     sleep(Duration::from_millis(300)).await;
 
     let ok = exchange(
@@ -383,9 +308,9 @@ async fn update_settings_succeeds() {
 async fn delete_workspace_unknown_id_is_silent() {
     // Documented behavior: DeleteWorkspace is idempotent; deleting a
     // non-existent workspace returns Success (matches DeleteAccount).
-    let pipe = unique_pipe_name();
-    let _daemon = spawn_daemon(&pipe);
-    wait_for_pipe(&pipe).await;
+    let pipe = common::unique_addr();
+    let _daemon = common::DaemonHandle::spawn(&pipe);
+    common::wait_for_addr(&pipe).await;
     sleep(Duration::from_millis(300)).await;
 
     let ok = exchange(
@@ -402,14 +327,16 @@ async fn delete_workspace_unknown_id_is_silent() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn get_workspace_unknown_id_errors() {
-    let pipe = unique_pipe_name();
-    let _daemon = spawn_daemon(&pipe);
-    wait_for_pipe(&pipe).await;
+    let pipe = common::unique_addr();
+    let _daemon = common::DaemonHandle::spawn(&pipe);
+    common::wait_for_addr(&pipe).await;
     sleep(Duration::from_millis(300)).await;
 
     let ok = exchange(
         &pipe,
-        IpcRequest::GetWorkspace { workspace_id: Uuid::new_v4() },
+        IpcRequest::GetWorkspace {
+            workspace_id: Uuid::new_v4(),
+        },
         |r| matches!(r, IpcResponse::Error { .. }),
     )
     .await;
@@ -418,18 +345,23 @@ async fn get_workspace_unknown_id_errors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn list_sessions_unknown_workspace_returns_empty() {
-    let pipe = unique_pipe_name();
-    let _daemon = spawn_daemon(&pipe);
-    wait_for_pipe(&pipe).await;
+    let pipe = common::unique_addr();
+    let _daemon = common::DaemonHandle::spawn(&pipe);
+    common::wait_for_addr(&pipe).await;
     sleep(Duration::from_millis(300)).await;
 
     let ok = exchange(
         &pipe,
-        IpcRequest::ListSessions { workspace_id: Uuid::new_v4() },
+        IpcRequest::ListSessions {
+            workspace_id: Uuid::new_v4(),
+        },
         |r| matches!(r, IpcResponse::Sessions(v) if v.is_empty()),
     )
     .await;
-    assert!(ok, "expected empty Sessions from ListSessions on unknown ws");
+    assert!(
+        ok,
+        "expected empty Sessions from ListSessions on unknown ws"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -437,14 +369,16 @@ async fn delete_account_unknown_id_succeeds() {
     // Documented behavior: deleting a non-existent account is idempotent and
     // returns Success. This matches `delete_account` which only deletes if it
     // finds something in the DB.
-    let pipe = unique_pipe_name();
-    let _daemon = spawn_daemon(&pipe);
-    wait_for_pipe(&pipe).await;
+    let pipe = common::unique_addr();
+    let _daemon = common::DaemonHandle::spawn(&pipe);
+    common::wait_for_addr(&pipe).await;
     sleep(Duration::from_millis(300)).await;
 
     let ok = exchange(
         &pipe,
-        IpcRequest::DeleteAccount { account_id: Uuid::new_v4() },
+        IpcRequest::DeleteAccount {
+            account_id: Uuid::new_v4(),
+        },
         |r| matches!(r, IpcResponse::Success),
     )
     .await;
@@ -453,139 +387,135 @@ async fn delete_account_unknown_id_succeeds() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn add_account_then_list_then_delete_round_trip() {
-    // Touches the real Windows Credential Manager. The credential_ref format
+    // Touches the real OS credential store. The credential_ref format
     // includes a per-test UUID so the entry is unique and cleanup is safe.
-    let pipe = unique_pipe_name();
-    let _daemon = spawn_daemon(&pipe);
-    wait_for_pipe(&pipe).await;
+    let pipe = common::unique_addr();
+    let _daemon = common::DaemonHandle::spawn(&pipe);
+    common::wait_for_addr(&pipe).await;
     sleep(Duration::from_millis(300)).await;
 
     // AddAccount → Success
     let label = format!("ipcsmoke-{}", Uuid::new_v4());
-    let ok = exchange(
+    let resp = common::call(
         &pipe,
         IpcRequest::AddAccount(AddAccountPayload {
             label: label.clone(),
             provider: ProviderType::ClaudeCode,
             api_key: "sk-ant-ipcsmoke-dummy-key-1234567890abcdef".into(),
         }),
-        |r| matches!(r, IpcResponse::Success),
     )
     .await;
-    assert!(ok, "AddAccount did not return Success");
+    assert!(
+        matches!(resp, IpcResponse::Success),
+        "AddAccount did not return Success, got {:?}",
+        resp
+    );
 
-    // ListAccounts → non-empty and contains our label. Retry
-    // briefly on ERROR_PIPE_BUSY while the previous server-side
-    // instance tears down.
-    let deadline2 = Instant::now() + Duration::from_secs(5);
-    let stream = loop {
-        match ClientOptions::new().open(&pipe) {
-            Ok(s) => break s,
-            Err(e) => {
-                if Instant::now() >= deadline2 {
-                    panic!("connect: {}", e);
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
+    // ListAccounts → non-empty and contains our label.
+    let resp = common::call(&pipe, IpcRequest::ListAccounts).await;
+    let account_id = match resp {
+        IpcResponse::Accounts(accs) => accs
+            .into_iter()
+            .find(|a| a.label == label)
+            .map(|a| a.id)
+            .expect("just-added account not in ListAccounts"),
+        other => panic!("ListAccounts: unexpected response: {:?}", other),
     };
-    let (reader, mut writer) = tokio::io::split(stream);
-    let mut buf = BufReader::new(reader);
-    let id = Uuid::new_v4();
-    let req = IpcMessage {
-        id,
-        body: IpcMessageBody::Request(IpcRequest::ListAccounts),
-    };
-    writer
-        .write_all(format!("{}\n", serde_json::to_string(&req).unwrap()).as_bytes())
-        .await
-        .unwrap();
-
-    let mut found_id: Option<Uuid> = None;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline && found_id.is_none() {
-        let mut line = String::new();
-        let n = tokio::time::timeout(Duration::from_millis(500), buf.read_line(&mut line))
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or(0);
-        if n == 0 {
-            continue;
-        }
-        if let Ok(parsed) = serde_json::from_str::<IpcMessage>(&line) {
-            if parsed.id == id {
-                if let IpcMessageBody::Response(IpcResponse::Accounts(accs)) = parsed.body {
-                    if let Some(a) = accs.into_iter().find(|a| a.label == label) {
-                        found_id = Some(a.id);
-                    }
-                }
-                break;
-            }
-        }
-    }
-    // Close write half so the next exchange can open a fresh
-    // connection without hitting ERROR_PIPE_BUSY.
-    drop(writer);
-    drop(buf);
-    let account_id = found_id.expect("just-added account not in ListAccounts");
 
     // DeleteAccount → Success
-    let ok = exchange(
+    let resp = common::call(&pipe, IpcRequest::DeleteAccount { account_id }).await;
+    assert!(
+        matches!(resp, IpcResponse::Success),
+        "DeleteAccount did not return Success, got {:?}",
+        resp
+    );
+
+    // ListAccounts → no longer contains the label.
+    let resp = common::call(&pipe, IpcRequest::ListAccounts).await;
+    let still_present = match resp {
+        IpcResponse::Accounts(accs) => accs.iter().any(|a| a.label == label),
+        other => panic!("ListAccounts: unexpected response: {:?}", other),
+    };
+    assert!(!still_present, "account was not actually deleted");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_session_end_to_end() {
+    let pipe = common::unique_addr();
+    let _daemon = common::DaemonHandle::spawn(&pipe);
+    common::wait_for_addr(&pipe).await;
+    sleep(Duration::from_millis(300)).await;
+
+    // Create a workspace, then a (stopped) session inside it.
+    let tmp = std::env::temp_dir().join(format!("forge-delss-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let resp = common::call(
         &pipe,
-        IpcRequest::DeleteAccount { account_id },
-        |r| matches!(r, IpcResponse::Success),
+        IpcRequest::CreateWorkspace(forge_shared::types::workspace::CreateWorkspacePayload {
+            name: "DelSess WS".into(),
+            root_directory: tmp.to_string_lossy().to_string(),
+            icon: None,
+            color: None,
+            tags: None,
+            description: None,
+            default_provider: Some(ProviderType::ClaudeCode),
+            default_account_id: None,
+        }),
     )
     .await;
-    assert!(ok, "DeleteAccount did not return Success");
-
-    // ListAccounts → no longer contains the label. Retry on PIPE_BUSY.
-    let deadline2 = Instant::now() + Duration::from_secs(5);
-    let stream = loop {
-        match ClientOptions::new().open(&pipe) {
-            Ok(s) => break s,
-            Err(e) => {
-                if Instant::now() >= deadline2 {
-                    panic!("connect: {}", e);
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
+    let ws_id = match resp {
+        IpcResponse::Workspace(ws) => ws.id,
+        other => panic!("CreateWorkspace: {:?}", other),
     };
-    let (reader, mut writer) = tokio::io::split(stream);
-    let mut buf = BufReader::new(reader);
-    let id = Uuid::new_v4();
-    let req = IpcMessage {
-        id,
-        body: IpcMessageBody::Request(IpcRequest::ListAccounts),
-    };
-    writer
-        .write_all(format!("{}\n", serde_json::to_string(&req).unwrap()).as_bytes())
-        .await
-        .unwrap();
 
-    let mut still_present = false;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        let mut line = String::new();
-        let n = tokio::time::timeout(Duration::from_millis(500), buf.read_line(&mut line))
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or(0);
-        if n == 0 {
-            continue;
-        }
-        if let Ok(parsed) = serde_json::from_str::<IpcMessage>(&line) {
-            if parsed.id == id {
-                if let IpcMessageBody::Response(IpcResponse::Accounts(accs)) = parsed.body {
-                    still_present = accs.iter().any(|a| a.label == label);
-                }
-                break;
-            }
-        }
+    let resp = common::call(
+        &pipe,
+        IpcRequest::CreateSession(forge_shared::types::session::CreateSessionPayload {
+            workspace_id: ws_id,
+            name: "doomed".into(),
+            provider: ProviderType::ClaudeCode,
+            account_id: None,
+            command: None,
+            args: None,
+            working_directory: None,
+            git_worktree: None,
+            pinned: None,
+        }),
+    )
+    .await;
+    let session_id = match resp {
+        IpcResponse::Session(s) => s.id,
+        other => panic!("CreateSession: {:?}", other),
+    };
+
+    // DeleteSession → Success.
+    let resp = common::call(&pipe, IpcRequest::DeleteSession { session_id }).await;
+    assert!(
+        matches!(resp, IpcResponse::Success),
+        "DeleteSession did not return Success, got {:?}",
+        resp
+    );
+
+    // The session is gone from ListSessions.
+    let resp = common::call(
+        &pipe,
+        IpcRequest::ListSessions {
+            workspace_id: ws_id,
+        },
+    )
+    .await;
+    match resp {
+        IpcResponse::Sessions(list) => assert!(list.is_empty(), "session not deleted: {:?}", list),
+        other => panic!("ListSessions: {:?}", other),
     }
-    drop(writer);
-    drop(buf);
-    assert!(!still_present, "account was not actually deleted");
+
+    // Deleting it again errors (unknown id).
+    let resp = common::call(&pipe, IpcRequest::DeleteSession { session_id }).await;
+    assert!(
+        matches!(resp, IpcResponse::Error { .. }),
+        "second DeleteSession should error, got {:?}",
+        resp
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

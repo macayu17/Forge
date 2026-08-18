@@ -2,714 +2,55 @@
 
 > **Purpose:** This file is the primary context document for any coding agent (Claude Code, Codex, etc.) working on the FORGE codebase. Read this file completely before making any changes. It defines architecture, module boundaries, implementation phases, conventions, and what must never be touched without explicit instruction.
 
-> **Last Updated:** 2026-06-14  
+> **Last Updated:** 2026-07-02
 > **Product PRD:** See `PRD.md`
 
 ---
 
-## Current Verified State (as of 2026-06-14)
+## Current Verified State (as of 2026-07-02)
 
-The following Phase 2-5 items are wired and verified by the test suite:
+The following Phase 2-6 items are wired and verified by the test suite:
 
-- **Layout persistence**: `IpcRequest::SaveLayout` / `GetLayout` in `forge-shared`; `WorkspaceManager::save_layout` / `get_layout` persist split sizes to the `layout_configs` table. Frontend (`apps/forge-app/src/App.tsx`) hydrates on first workspace activation and saves from `Group.onLayoutChange` (guarded by a change-detection check to avoid re-save loops).
+- **Layout persistence**: `IpcRequest::SaveLayout` / `GetLayout` in `forge-shared`; `WorkspaceManager::save_layout` / `get_layout` persist split sizes to the `layout_configs` table. Frontend (`apps/FORGE-app/src/App.tsx`) hydrates on first workspace activation and saves from `Group.onLayoutChange` (guarded by a change-detection check to avoid re-save loops).
 - **Scrollback persistence (Phase 5)**: `PtyManager::flush_scrollback_to_disk` and `restore_scrollback_from_disk` write / read `{data_dir}/scrollback/{session_id}.bin`. `SessionManager::start_session` restores prior scrollback after PTY spawn; `stop_session` flushes before kill. A 30s periodic flush (`SessionManager::flush_active_scrollback`) runs from `main.rs` so a hard crash does not lose recent output. Covered by `tests/scrollback_smoke.rs` (`scrollback_survives_stop_then_start`).
 - **Settings**: `IpcRequest::GetSettings` / `UpdateSettings` are DB-backed via the `settings` table.
+- **Snapshots (Phase 6)**: `SnapshotManager` + `IpcRequest::CreateSnapshot` / `ListSnapshots` / `GetSnapshot` / `DeleteSnapshot` + `forge snapshot` CLI subcommand. Covered by `tests/snapshot_smoke.rs`.
+- **Daemon health (Phase 6)**: `HealthMonitor` + `IpcRequest::GetHealth` + `IpcEvent::DaemonHealth` (5s periodic tick from `main.rs`) + `forge health` CLI subcommand. Covered by unit tests in `health.rs` and `tests/health_smoke.rs`.
+- **Resource monitoring (Phase 6)**: `monitor::ResourceMonitor` polled every 10s from `main.rs` for sessions in `Running` with a known pid; samples stored in a per-session `VecDeque<ResourceSnapshot>` ring (`SessionManager::RESOURCE_SNAPSHOT_RETENTION = 60`) and broadcast as `IpcEvent::ResourceSnapshotTaken`. `IpcRequest::ListResourceSnapshots` returns the ring for a session. `forge resources <session_id>` CLI subcommand. Covered by `tests/resource_smoke.rs` and `crates/forge-cli/tests/cli_smoke.rs`.
+- **Credential redaction (Phase 6)**: All log callsites in the daemon use `forge_log!` which routes through `CredentialRedactor` (22 patterns). Covered by 41 unit tests in `log/mod.rs`.
+- **PTY environment isolation**: `PtyManager::spawn` clears `portable_pty::CommandBuilder`'s inherited base environment and rebuilds it from a small allowlist (`PATH`, shell/home/temp basics) before adding `TERM`, workspace env, and account credentials. Covered by `pty::manager::tests::pty_command_env_is_allowlisted`; manager-level smoke tests still prove spawned sessions run after the allowlist.
+- **Cross-platform IPC transport (Phase 1)**: `forge-shared::ipc::transport` resolves the IPC address per platform (`\\.\pipe\forge-ipc-v1` on Windows, `/tmp/forge-ipc.sock` on macOS / Linux), overridable via `FORGE_PIPE_NAME`. The daemon's `IpcListener` / `IpcStream` abstracts over `NamedPipeServer` and `UnixListener`; the per-connection request handler is platform-agnostic. The CLI and TUI use the same abstraction on the client side. `forge-cli` and `forge-tui` now cross-compile cleanly to `x86_64-unknown-linux-gnu` (the daemon crate is gated on the build host's C toolchain for `libsqlite3-sys`, but no source change is needed). Covered by 2 unit tests in `forge-shared::ipc::transport`, an in-process `cfg(unix)` smoke test (`unix_transport_smoke::listener_accepts_one_client_and_exchanges_message`) in `crates/forge-daemon/src/ipc/server.rs`, and a real subprocess end-to-end test suite (`crates/forge-daemon/tests/unix_ipc_smoke.rs`, `cfg(unix)`-gated) that spawns `forge-daemon` against a fresh Unix socket path. The daemon integration test fixture in `crates/forge-daemon/tests/common/mod.rs` is now cross-platform, so the existing 15 integration suites (149 tests) run on Linux CI as well as Windows.
+- **Daemon lifecycle IPC (system-tray v1 foundation)**: `IpcRequest::DaemonPing` and `IpcRequest::DaemonShutdown` plus `IpcResponse::Pong { started_at_ms }` give the CLI / GUI / TUI a way to probe liveness and request a clean exit. The daemon's `IpcServer` now owns a `watch::Sender<bool>` / `watch::Receiver<bool>` and a `ShutdownHandle` accessor; the `run()` loop does `tokio::select!` on `shutdown_rx.changed()` + `listener.accept()` so the server returns from `run()` on a clean shutdown rather than needing a forced kill. The `DaemonShutdown` handler flushes active scrollback, stops every Running session via `running_sessions_with_pid()` (matching `taskkill /F` semantics), then sends the shutdown signal and replies `Success`. The CLI's `forge daemon stop` tries `IpcRequest::DaemonShutdown` first and falls back to `taskkill` / `pkill` only if the IPC path returns an error. `forge daemon start` spawns the binary detached (Windows: `CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW`; Unix: `libc::setsid()` in `pre_exec`). `forge daemon ping` sends `DaemonPing` and prints the start time. Covered by 3 daemon tests in `crates/forge-daemon/tests/daemon_lifecycle_smoke.rs` (ping returns pong with start time; shutdown returns Success and the listener disappears within 5s; shutdown stops running sessions so a fresh daemon sees them as `Stopped` on restart), 3 CLI tests in `crates/forge-cli/tests/cli_smoke.rs` (`daemon ping` human / JSON / clean stop), and 3 round-trip cases in `crates/forge-shared/tests/protocol.rs` (`DaemonPing` request, `Pong` non-zero, `Pong` zero). The actual system-tray icon (Phase 5 tray UI) is still pending; this is the clean-shutdown foundation only.
 - **Daemon recovery**: `SessionManager::load_from_db` downgrades any sessions that were `Running` / `Idle` / `Waiting` at last shutdown to `Stopped`, clearing `pid` and `pty_id`. Covered by `tests/session_smoke.rs::load_from_db_recovers_existing_sessions_as_stopped`.
-
-Still pending (Phase 5+):
-
-- Snapshots: `0002_add_snapshots.sql` defines `workspace_snapshots` and `mcp_servers` tables but no Rust code uses them yet. `crates/forge-daemon/src/snapshot/` does not exist.
-- Daemon-as-system-tray: daemon currently runs as a console process started by the GUI on launch; tray icon and detached-process mode are not implemented.
-- TUI (`forge-tui`) and full CLI subcommand coverage are pending Phase 7-8.
-
-Test counts (last green run): 109 daemon tests across 12 integration suites, plus 9 CLI tests, all passing.
-
----
-
-## Table of Contents
-
-1. [What FORGE Is](#1-what-forge-is)
-2. [Repository Layout](#2-repository-layout)
-3. [Architecture Overview](#3-architecture-overview)
-4. [Module Definitions and Boundaries](#4-module-definitions-and-boundaries)
-5. [Implementation Phases](#5-implementation-phases)
-6. [Key Interfaces and Contracts](#6-key-interfaces-and-contracts)
-7. [Coding Conventions](#7-coding-conventions)
-8. [State Management Rules](#8-state-management-rules)
-9. [Security Rules — Non-Negotiable](#9-security-rules--non-negotiable)
-10. [Testing Expectations](#10-testing-expectations)
-11. [What Must Never Be Changed Without Explicit Instruction](#11-what-must-never-be-changed-without-explicit-instruction)
-12. [Common Agent Tasks and How to Approach Them](#12-common-agent-tasks-and-how-to-approach-them)
-13. [Environment Setup](#13-environment-setup)
-14. [Build and Run Commands](#14-build-and-run-commands)
-15. [IPC Protocol Reference](#15-ipc-protocol-reference)
-16. [Database Schema Migrations](#16-database-schema-migrations)
-17. [Adding a New Agent Provider](#17-adding-a-new-agent-provider)
-18. [Debugging Tips](#18-debugging-tips)
-
----
-
-
-## 1. What FORGE Is
-
-FORGE ships as **four executable components** that all share one background daemon and one data layer:
-
-| Component | Crate | Distributed as | Role |
-|---|---|---|---|
-| **Daemon** | `forge-daemon` | Bundled in GUI installer; `@forge-agent/daemon` npm pkg for TUI-only users | Source of truth. Manages all PTYs, sessions, credentials, IPC server. Runs even when GUI is closed. |
-| **GUI** | `forge-app` | Tauri installer (`.exe` / `.dmg` / `.AppImage`) | Visual multi-pane workspace manager. Pure view + command layer over daemon. |
-| **TUI** | `forge-tui` | `@forge-agent/tui` npm/bun package | Keyboard-driven terminal interface. Pure view + command layer over daemon. |
-| **CLI** | `forge-cli` | `@forge-agent/cli` npm/bun package | Daemon controller for scripting, shell integration, and power users. |
-
-> **The daemon is the source of truth. GUI, TUI, and CLI are all thin clients that send commands and receive events.**
-
----
-
-## 2. Repository Layout
-
-```
-nexus/
-├── Cargo.toml                    # Rust workspace root
-├── package.json                  # Node.js workspace root (pnpm)
-├── pnpm-workspace.yaml           # pnpm workspace: apps/forge-app, npm/*
-│
-├── crates/
-│   ├── forge-daemon/             # Background daemon binary
-│   │   ├── src/
-│   │   │   ├── main.rs
-│   │   │   ├── ipc/              # IPC server (named pipe / unix socket)
-│   │   │   ├── pty/              # PTY management
-│   │   │   ├── session/          # Session lifecycle
-│   │   │   ├── workspace/        # Workspace config management
-│   │   │   ├── account/          # Credential management
-│   │   │   ├── provider/         # Agent provider adapters
-│   │   │   ├── db/               # SQLite via sqlx
-│   │   │   ├── log/              # Structured logging + redaction
-│   │   │   └── monitor/          # Resource usage polling
-│   │   └── Cargo.toml
-│   │
-│   ├── forge-tui/                # Ratatui TUI binary
-│   │   ├── src/
-│   │   │   ├── main.rs
-│   │   │   ├── app.rs            # TUI app loop
-│   │   │   ├── views/            # TUI view components
-│   │   │   ├── input.rs          # Keyboard event handling
-│   │   │   └── ipc_client.rs     # IPC client (reuses forge-shared)
-│   │   └── Cargo.toml
-│   │
-│   ├── forge-cli/                # Lightweight CLI binary (forge status, forge sessions, etc.)
-│   │   ├── src/
-│   │   │   ├── main.rs
-│   │   │   ├── commands/         # One file per subcommand
-│   │   │   │   ├── status.rs
-│   │   │   │   ├── sessions.rs
-│   │   │   │   ├── start.rs
-│   │   │   │   ├── stop.rs
-│   │   │   │   ├── switch_account.rs
-│   │   │   │   ├── doctor.rs     # Setup diagnostics
-│   │   │   │   ├── logs.rs
-│   │   │   │   ├── snapshot.rs
-│   │   │   │   ├── init.rs       # Scaffold forge.workspace.json
-│   │   │   │   └── completions.rs
-│   │   │   ├── output.rs         # Human-readable + --json output formatting
-│   │   │   └── ipc_client.rs     # IPC client (reuses forge-shared)
-│   │   └── Cargo.toml
-│   │
-│   └── forge-shared/             # Shared types and IPC protocol definitions
-│       ├── src/
-│       │   ├── lib.rs
-│       │   ├── types/            # WorkspaceConfig, SessionConfig, Account, etc.
-│       │   ├── ipc/              # IpcMessage, IpcRequest, IpcResponse enums
-│       │   └── error.rs          # Shared error types
-│       └── Cargo.toml
-│
-├── apps/
-│   └── forge-app/                # Tauri GUI application
-│       ├── src-tauri/            # Tauri backend (Rust)
-│       │   ├── src/
-│       │   │   ├── main.rs
-│       │   │   ├── commands.rs   # Tauri command handlers (thin wrappers over IPC)
-│       │   │   └── ipc_client.rs # Uses forge-shared IPC client
-│       │   └── Cargo.toml
-│       └── src/                  # React frontend
-│           ├── main.tsx
-│           ├── App.tsx
-│           ├── store/            # Zustand stores
-│           ├── components/       # UI components
-│           │   ├── workspace/
-│           │   ├── session/
-│           │   ├── terminal/     # xterm.js wrapper
-│           │   ├── account/
-│           │   └── palette/      # Command palette
-│           ├── hooks/            # Custom React hooks
-│           ├── lib/              # Utilities, API client to Tauri commands
-│           └── types/            # TypeScript types (mirrored from forge-shared)
-│
-├── npm/                          # npm package scaffolding for TUI + CLI distribution
-│   ├── forge-tui/                # Root package: @forge-agent/tui
-│   │   ├── package.json          # optionalDependencies → platform packages
-│   │   ├── install.js            # Detects platform+arch, copies correct binary
-│   │   └── bin/                  # Populated by install.js at install time
-│   ├── forge-cli/                # Root package: @forge-agent/cli
-│   │   ├── package.json
-│   │   ├── install.js
-│   │   └── bin/
-│   └── platforms/                # Platform-specific binary wrapper packages
-│       ├── forge-tui-win32-x64/
-│       ├── forge-tui-win32-arm64/
-│       ├── forge-tui-darwin-x64/
-│       ├── forge-tui-darwin-arm64/
-│       ├── forge-tui-linux-x64-gnu/
-│       ├── forge-tui-linux-x64-musl/
-│       ├── forge-cli-win32-x64/
-│       ├── forge-cli-darwin-arm64/
-│       └── ...                   # Same platform matrix for CLI
-│
-├── scripts/
-│   ├── build-npm-packages.sh     # Copies built Rust binaries into npm/platforms/*/
-│   ├── publish-npm.sh            # Publishes platform packages first, then root packages
-│   └── release.sh                # Orchestrates: build → sign → publish → winget/brew PRs
-│
-├── .github/
-│   └── workflows/
-│       ├── ci.yml                # Run tests on all PRs
-│       ├── release-gui.yml       # Build + sign + publish Tauri GUI installer
-│       ├── release-npm.yml       # cross-rs matrix build → publish npm packages
-│       └── release-brew-winget.yml # Auto-submit Homebrew + winget PRs on new release
-│
-├── migrations/                   # SQLite migration files (numbered, sequential)
-│   ├── 0001_initial.sql
-│   ├── 0002_add_snapshots.sql
-│   └── ...
-│
-├── templates/                    # Built-in workspace templates
-│   └── default.json
-│
-├── docs/
-│   ├── PRD.md                    # Product requirements
-│   ├── agents.md                 # This file
-│   └── ARCHITECTURE.md           # Deep-dive architecture notes
-│
-└── tests/
-    ├── daemon/                   # Integration tests for daemon
-    ├── ipc/                      # IPC protocol conformance tests
-    ├── cli/                      # CLI subcommand integration tests
-    └── e2e/                      # End-to-end tests (WebDriver + Tauri test harness)
-```
-
----
-
-
-## 3. Architecture Overview
-
-### Data Flow (GUI → Daemon → PTY)
-
-```
-User types in xterm.js
-       ↓
-React keydown event → invoke Tauri command "pty_write"
-       ↓
-Tauri command handler → sends IpcRequest::PtyWrite { pty_id, data } over named pipe
-       ↓
-Daemon IPC server receives request → routes to PtyManager
-       ↓
-PtyManager writes data bytes to PTY master fd
-       ↓
-PTY process (claude / codex) receives input
-```
-
-### Data Flow (PTY → Daemon → GUI)
-
-```
-PTY process writes output bytes
-       ↓
-PtyManager reads from PTY master fd (async loop per PTY)
-       ↓
-OutputProcessor: checks for rate-limit patterns, token usage patterns
-       ↓
-Daemon broadcasts IpcEvent::PtyOutput { pty_id, data } to all connected clients
-       ↓
-Tauri IPC client receives event → Tauri emits JS event "pty-output"
-       ↓
-React listens to "pty-output" → xterm.js.write(data)
-```
-
-### Session Persistence Flow (App Close → Reopen)
-
-```
-User closes GUI window
-       ↓
-Tauri sends IpcRequest::GuiDetach to daemon
-       ↓
-Daemon marks this GUI client as disconnected; all PTYs continue running
-       ↓
----- time passes ----
-User opens GUI again
-       ↓
-Tauri starts → opens named pipe connection to daemon
-       ↓
-Tauri sends IpcRequest::GuiAttach
-       ↓
-Daemon responds with IpcResponse::FullState { workspaces, sessions, session_states }
-       ↓
-React populates Zustand store from full state
-       ↓
-For each session pane: send IpcRequest::PtyGetScrollback { pty_id }
-       ↓
-xterm.js writes scrollback, then streams live output from daemon
-```
-
----
-
-
-## 4. Module Definitions and Boundaries
-
-### 4.1 `forge-daemon` Modules
-
-#### `pty/`
-
-**Responsibility:** Spawn, resize, kill, read, and write to PTY processes. Abstract over OS differences (ConPTY on Windows, POSIX openpty on macOS/Linux).
-
-**Key types:**
-- `PtyHandle` — opaque handle to a running PTY
-- `PtyManager` — owns all live `PtyHandle`s; indexed by `PtyId (UUID)`
-- `PtyOutput` — streamed output bytes from a PTY
-
-**Rules:**
-- This module has NO knowledge of sessions, workspaces, or accounts
-- It only knows about PTY processes and their I/O
-- All spawning goes through `PtyManager::spawn(command, args, env, cwd, size)`
-- On Windows: use `portable_pty::native_pty_system()` which returns ConPTY
-- PTY output must flow through `OutputProcessor` before being forwarded
-
-#### `session/`
-
-**Responsibility:** Manage session lifecycle (create, start, stop, restart, status tracking). Coordinate between PTY manager and database.
-
-**Key types:**
-- `SessionManager` — owns session state; handles lifecycle transitions
-- `SessionHandle` — tracks a live session (config + state + PTY ID)
-- `SessionStatus` — enum: Running, Idle, Waiting, RateLimited, Stopped, Error, Suspended
-
-**Rules:**
-- Session state must be written to SQLite on every status transition
-- Session manager calls `PtyManager` to spawn/kill PTYs, but never holds PTY handles directly
-- When a session is `RateLimited`, do NOT automatically restart — emit `SessionEvent::RateLimitDetected` and wait for explicit `SessionManager::switch_account(session_id, new_account_id)`
-
-#### `workspace/`
-
-**Responsibility:** Load, save, and manage workspace configurations. Handle workspace lifecycle (create, archive, delete, snapshot).
-
-**Key types:**
-- `WorkspaceManager`
-- `WorkspaceConfig`
-
-**Rules:**
-- Always write to SQLite via `db/` module; never write workspace JSON files directly
-- Backup workspace config before every write (copy to `_prev` column in SQLite)
-- Workspace deletion must check for active sessions and refuse if any are `Running` without explicit `force=true`
-
-#### `account/`
-
-**Responsibility:** Store, retrieve, and manage agent provider credentials. Interface with OS keychain.
-
-**Key types:**
-- `AccountManager`
-- `Account`
-- `CredentialStore` trait with platform-specific implementations
-
-**Rules:**
-- Credentials must ONLY flow out of this module as `CredentialInjection { key: String, value: String }` for the specific purpose of PTY env injection at spawn
-- Credentials must NEVER be logged, serialized to JSON, or put in any IPC message
-- The `CredentialInjection` struct must not implement `Debug` or `Display`
-- Account metadata (label, provider, last used) is stored in SQLite; the key itself is ONLY in the OS keychain
-
-#### `provider/`
-
-**Responsibility:** Per-agent-CLI knowledge: what command to run, what env vars to inject, what output patterns mean rate limiting, how to parse token usage.
-
-**Key types:**
-- `AgentProvider` trait
-- `ClaudeCodeProvider`
-- `CodexProvider`
-
-**Rules:**
-- Adding a new provider should require ONLY adding a new file in `provider/` implementing `AgentProvider`
-- No provider-specific code should appear in `session/`, `pty/`, or `workspace/`
-- Provider detection (is the CLI installed?) must be side-effect free; it only reads PATH
-
-#### `db/`
-
-**Responsibility:** All SQLite interactions. Schema migrations. Query functions.
-
-**Rules:**
-- All SQL must be in this module; no raw SQL anywhere else
-- Use `sqlx::query!` or `sqlx::query_as!` macros for compile-time query checking
-- Migrations are numbered files in `migrations/`; run on startup via `sqlx::migrate!()`
-- Sensitive columns (env overrides) must use the `EncryptedText` custom type which transparently encrypts/decrypts
-- Never expose raw `sqlx::Row`; always map to domain types before returning
-
-#### `log/`
-
-**Responsibility:** Structured logging with automatic credential redaction.
-
-**Rules:**
-- ALL log statements in the entire daemon must use the `forge_log!` macro from this module, not `tracing::` directly
-- The macro passes output through `CredentialRedactor` before emitting
-- `CredentialRedactor` maintains a regex set of known key patterns (e.g., `sk-ant-...`, `sk-...`) and replaces them with `[REDACTED]`
-- Log level is controlled by `FORGE_LOG` env var
-
-#### `ipc/`
-
-**Responsibility:** Named pipe server (Windows) / Unix socket server (macOS/Linux). Accept client connections, route requests, broadcast events.
-
-**Rules:**
-- IPC message types are defined in `forge-shared/src/ipc/`; never define message types here
-- This module only does: serialize/deserialize messages, route requests to correct manager, broadcast events to all connected clients
-- Use `serde_json` for message encoding (newline-delimited JSON, one message per line)
-
----
-
-### 4.2 `forge-shared` Module
-
-This crate is the **contract layer** between daemon, GUI, TUI, and CLI.
-
-**Rules:**
-- Any type that crosses a process boundary (IPC, Tauri commands) MUST be defined here
-- Types must derive `serde::Serialize`, `serde::Deserialize`, and `Clone`
-- Breaking changes to types in this crate are considered breaking API changes and require a version bump
-- No platform-specific code in this crate
-
----
-
-### 4.3 `forge-cli` Module
-
-**Responsibility:** Expose daemon functionality as a command-line tool. Thin IPC client only — zero business logic.
-
-**Key types:**
-- `Cli` — top-level `clap` struct with subcommand enum
-- `OutputRenderer` — trait with `HumanRenderer` and `JsonRenderer` implementations
-- `DoctorCheck` — result of a single diagnostic check (name, status, message)
-
-**Rules:**
-- Every subcommand opens an IPC connection, sends exactly one `IpcRequest`, waits for `IpcResponse`, renders, disconnects
-- If no daemon is running (IPC connection refused): print `"forge daemon is not running."` to stderr; exit 1. Do NOT start the daemon automatically.
-- `--json` output goes to stdout only. All warnings, prompts, and progress messages go to stderr.
-- `doctor` must not require a daemon connection for its first checks (PATH, keychain). Daemon connectivity is one of its checks, not a prerequisite.
-- `init` writes `forge.workspace.json` to the current directory. It must warn if a file already exists and prompt before overwriting.
-- Shell completions are generated at CLI build time via `clap_complete`; the `completions` subcommand emits them to stdout for the user to redirect.
-- The CLI binary must start and print `--help` in < 100ms with no daemon running (no blocking IPC call at startup).
-
----
-
-### 4.4 `forge-app` Frontend Rules
-
-- All state lives in Zustand stores; no local component state for domain data
-- Components are pure UI; they call Tauri commands and read from stores
-- No direct calls to the daemon from the frontend; everything goes through Tauri commands
-- xterm.js instance is stored in a React `ref`, not in Zustand (it's not serializable)
-- Terminal panes use `React.memo` to prevent re-renders from unrelated state changes
-- All Tauri command calls are wrapped in typed functions in `src/lib/tauri.ts`
-
----
-
-
-## 5. Implementation Phases
-
-Work through phases in order. Do not start a later phase until the earlier phase's acceptance criteria are met.
-
-### Phase 1 — Daemon Core (Foundation)
-
-**Goal:** A working daemon that can spawn PTY sessions and serve them over IPC.
-
-**Tasks (in order):**
-1. Set up Cargo workspace with `forge-daemon`, `forge-shared`, `forge-tui` (stub), `forge-cli` (stub), `forge-app` (stub)
-2. Implement `forge-shared`: core types (`WorkspaceConfig`, `SessionConfig`, `Account`, `PtyId`)
-3. Implement `forge-shared`: IPC message types (`IpcRequest`, `IpcResponse`, `IpcEvent` enums)
-4. Implement `db/`: SQLite init, migrations 0001 (initial schema), `EncryptedText` type
-5. Implement `pty/`: `PtyManager` with `spawn`, `write`, `kill`, `resize`; output streaming via `tokio::sync::broadcast`
-6. Implement `account/`: `CredentialStore` trait + `WindowsCredentialStore` impl
-7. Implement `provider/`: `AgentProvider` trait + `ClaudeCodeProvider` + `CodexProvider`
-8. Implement `session/`: `SessionManager` with `create`, `start`, `stop`, `restart`, status tracking
-9. Implement `workspace/`: `WorkspaceManager` with `create`, `load`, `save`, `list`
-10. Implement `ipc/`: named pipe server (Windows); basic request/response + event broadcast
-11. Write integration tests: spawn a real bash/sh process via PTY, write to it, read output
-
-**Exit criteria:**
-- `cargo test` passes for daemon
-- Can start daemon, connect via IPC test client, create workspace, create session, see PTY output in test client
-
----
-
-### Phase 2 — Tauri Shell + Basic GUI
-
-**Goal:** A window showing one terminal pane connected to a live PTY.
-
-**Tasks (in order):**
-1. Set up Tauri v2 project with React + Vite + TypeScript
-2. Implement IPC client in `forge-app/src-tauri/` using `forge-shared` types
-3. Implement Tauri commands: `create_workspace`, `list_workspaces`, `create_session`, `start_session`, `stop_session`, `pty_write`, `pty_get_scrollback`
-4. Implement Tauri event forwarding: daemon `IpcEvent::PtyOutput` → Tauri JS event `pty-output`
-5. React: set up Zustand stores (`workspaceStore`, `sessionStore`, `ptyStore`)
-6. React: implement `TerminalPane` component wrapping xterm.js
-7. React: implement basic workspace list sidebar
-8. React: implement session pane container (single pane first)
-9. React: connect `TerminalPane` to `pty-output` events and `pty_write` command
-10. Implement daemon start-on-app-launch (Tauri plugin or sidecar)
-
-**Exit criteria:**
-- App launches, shows workspace list
-- User can create a workspace and start a Claude Code session
-- Terminal pane shows PTY output and accepts keyboard input
-
----
-
-### Phase 3 — Split Layout + Multi-Session
-
-**Goal:** Support multiple sessions in a workspace with a split-pane layout.
-
-**Tasks (in order):**
-1. Implement split-pane layout engine in React (horizontal + vertical splits, resizable)
-2. Implement session list sidebar (sessions in current workspace)
-3. Implement "New Session" flow (provider picker + account picker + working dir)
-4. Implement pane focus management (click to focus, keyboard tab between panes)
-5. Implement session status badges in pane headers (color-coded by status)
-6. Implement `stop`, `restart` session actions from pane header
-7. Implement layout persistence: save split config to `layout_configs` table on every change
-8. Implement layout restore on workspace open
-
-**Exit criteria:**
-- Can run 2+ sessions in split panes
-- Closing and reopening the app restores the layout exactly
-
----
-
-### Phase 4 — Account Management + Rate Limit Detection
-
-**Goal:** Multiple accounts; rate limit detection; manual account switch.
-
-**Tasks (in order):**
-1. Implement Account management UI: add/remove/label accounts
-2. Implement `AccountSwitcherPanel` component (show accounts grouped by provider, one-click switch)
-3. Implement per-session account indicator in session header
-4. Implement `OutputProcessor` in daemon: scan PTY output for rate-limit patterns per provider
-5. When rate limit detected: emit `IpcEvent::RateLimitDetected { session_id }`
-6. React: listen for rate limit event, show toast notification on affected session pane
-7. Implement `switch_account` Tauri command → daemon restarts session PTY with new credentials
-8. Test: inject fake rate-limit output into PTY, verify notification appears
-
-**Exit criteria:**
-- Can add 2 Anthropic accounts
-- Running Claude Code session shows a toast when rate limit pattern detected
-- User can switch to second account; session restarts with new key (verified via env in test)
-
----
-
-### Phase 5 — Daemon Persistence + Session Recovery
-
-**Goal:** Sessions survive GUI close and app restart.
-
-**Tasks (in order):**
-1. Implement daemon as Windows system tray process (or minimal background process) that survives GUI close
-2. Implement `GuiDetach` / `GuiAttach` IPC messages
-3. Implement `FullState` response: daemon serializes all workspaces + sessions + states on GUI attach
-4. Implement scrollback buffer persistence: flush scrollback to disk on session pause/stop and every 30 seconds
-5. Implement scrollback restore: on GUI attach, load last scrollback from disk for each session, write to xterm.js before connecting live stream
-6. Implement startup recovery: on daemon start after crash, sessions that were `Running` are marked `Stopped`; configs preserved
-
-**Exit criteria:**
-- Close GUI with 2 active sessions; reopen GUI; both sessions reconnected with scrollback visible
-- Kill daemon process (simulate crash); restart daemon; sessions shown as Stopped; can relaunch each with one click
-
----
-
-### Phase 6 — Settings, Command Palette, Status Bar
-
-**Goal:** Complete the app shell UX.
-
-**Tasks (in order):**
-1. Implement Settings panel (General, Accounts, Terminal appearance)
-2. Implement Command Palette (Ctrl+P): fuzzy search over workspaces and sessions
-3. Implement Status Bar: daemon status indicator, active session count, total active time
-4. Implement Keyboard shortcut cheatsheet overlay
-5. Implement onboarding wizard (first launch detection, CLI detection, first account, first workspace)
-
-**Exit criteria:**
-- Settings changes persist across restarts
-- Command palette navigates to any workspace or session by name
-- Onboarding wizard completes without error on a fresh install
-
----
-
-### Phase 7 — TUI Mode
-
-**Goal:** Full TUI mode using Ratatui, connecting to same daemon.
-
-**Tasks (in order):**
-1. Set up `forge-tui` binary with Ratatui
-2. Implement IPC client (same as GUI; reuse `forge-shared`)
-3. Implement workspace tab bar
-4. Implement session pane layout (horizontal/vertical splits using Ratatui layout)
-5. Implement PTY terminal rendering in Ratatui using a raw terminal cell buffer
-6. Implement keyboard input routing to focused PTY
-7. Implement TUI command palette
-8. Implement account switcher panel
-9. Implement all keyboard shortcuts from PRD Section 14.3
-
-**Exit criteria:**
-- `cargo run -p forge-tui` launches in terminal
-- Full workflow (create workspace, launch session, type commands, switch account) is keyboard-driven
-- TUI connects to same daemon as GUI (can run GUI and TUI simultaneously against same daemon)
-
----
-
-### Phase 8 — CLI (`forge-cli`) + npm Packaging
-
-**Goal:** `@forge-agent/cli` and `@forge-agent/tui` installable via `npx` / `bunx` on all platforms.
-
-**Tasks (in order):**
-1. Implement `forge-cli` binary using `clap` crate for subcommand parsing
-2. Implement each subcommand in `crates/forge-cli/src/commands/`:
-   - `status` → `IpcRequest::GetFullState`, print summary
-   - `sessions` → `IpcRequest::ListSessions` across all workspaces, print table
-   - `start` / `stop` → `IpcRequest::StartSession` / `StopSession`
-   - `switch-account` → `IpcRequest::SwitchAccount`
-   - `logs` → tail `%APPDATA%\FORGE\logs\activity.log` filtered by session ID
-   - `snapshot create` → `IpcRequest::CreateSnapshot`
-   - `completions` → emit shell completion script via `clap_complete` crate
-   - `doctor` → check PATH for CLIs, ping daemon IPC, verify keychain access, print status per check
-   - `init` → interactive prompt to scaffold `forge.workspace.json` in current directory
-3. Implement `output.rs`: two renderers — human-readable table (default) and `--json` mode for scripts
-4. Write integration tests in `tests/cli/`: spawn daemon subprocess, run CLI binary, assert stdout
-5. Set up `npm/` scaffold:
-   - Write `npm/forge-cli/install.js` using `process.platform` + `process.arch` detection
-   - Write `npm/forge-tui/install.js` (same pattern)
-   - Write `npm/platforms/*/package.json` stubs with binary path and version
-6. Write `scripts/build-npm-packages.sh`: invokes `cross-rs` for all 8 targets, copies binaries into `npm/platforms/*/`
-7. Write `scripts/publish-npm.sh`: publishes platform packages first, then root packages (ordering matters)
-8. Set up GitHub Actions `release-npm.yml`: matrix build → checksum → publish
-9. Test `npx @forge-agent/cli forge doctor` in CI on Linux x64 and Windows x64 runners
-
-**Key rules for `forge-cli`:**
-- CLI is a thin IPC client — it calls the daemon for everything; no business logic lives here
-- If daemon is not running, all commands except `doctor` exit 1 with: `"forge daemon is not running. Start it with: forge daemon start"`
-- `--json` flag produces valid JSON on stdout only; human messages go to stderr
-- `forge init` supports both interactive mode and flag-driven mode (`--name`, `--root`, `--provider`) for scripting
-- Binary size targets: `forge-cli` < 8MB per platform; `forge-tui` < 15MB per platform
-- npm packages must have zero runtime npm dependencies (binary only)
-
-**Exit criteria:**
-- `cargo run -p forge-cli -- status` prints session table when daemon is running
-- `cargo run -p forge-cli -- doctor` exits 0 on a healthy machine, exits 1 with error list on broken setup
-- `cargo run -p forge-cli -- sessions --json | jq .` produces valid JSON
-- `npm pack` succeeds on `npm/forge-cli/` and `npm/forge-tui/`
-- In CI: `npx @forge-agent/cli forge --version` prints the correct version on Linux x64
-
----
-
-
-## 6. Key Interfaces and Contracts
-
-### 6.1 `AgentProvider` Trait
-
-```rust
-// In: crates/forge-shared/src/provider.rs
-
-pub trait AgentProvider: Send + Sync {
-    /// Human-readable provider name
-    fn name(&self) -> &str;
-
-    /// Provider type enum
-    fn provider_type(&self) -> ProviderType;
-
-    /// Check if CLI is available on system PATH. No side effects.
-    fn detect_installed(&self) -> Option<std::path::PathBuf>;
-
-    /// Build the OS Command for spawning the agent session.
-    /// This is the only place credentials are injected into env.
-    fn build_spawn_command(
-        &self,
-        session: &SessionConfig,
-        credential: Option<&CredentialInjection>,
-    ) -> std::process::Command;
-
-    /// Patterns to match in PTY output indicating rate limit.
-    fn rate_limit_patterns(&self) -> &[&str];
-
-    /// Patterns to extract token usage from PTY output.
-    fn token_usage_patterns(&self) -> &[TokenUsagePattern];
-}
-```
-
-### 6.2 `IpcRequest` Enum (abridged)
-
-```rust
-// In: crates/forge-shared/src/ipc/mod.rs
-
-#[derive(Serialize, Deserialize, Clone)]
-#[serde(tag = "type", content = "payload")]
-pub enum IpcRequest {
-    GuiAttach,
-    GuiDetach,
-    ListWorkspaces,
-    CreateWorkspace(CreateWorkspacePayload),
-    DeleteWorkspace { workspace_id: Uuid, force: bool },
-    GetWorkspace { workspace_id: Uuid },
-    ListSessions { workspace_id: Uuid },
-    CreateSession(CreateSessionPayload),
-    StartSession { session_id: Uuid },
-    StopSession { session_id: Uuid },
-    RestartSession { session_id: Uuid },
-    SwitchAccount { session_id: Uuid, account_id: Uuid },
-    PtyWrite { pty_id: String, data: Vec<u8> },
-    PtyResize { pty_id: String, cols: u16, rows: u16 },
-    PtyGetScrollback { pty_id: String },
-    ListAccounts,
-    AddAccount(AddAccountPayload),
-    DeleteAccount { account_id: Uuid },
-    GetSessionState { session_id: Uuid },
-    GetFullState,
-    // ... etc
-}
-```
-
-### 6.3 `IpcEvent` Enum (broadcast, daemon → all clients)
-
-```rust
-#[derive(Serialize, Deserialize, Clone)]
-#[serde(tag = "type", content = "payload")]
-pub enum IpcEvent {
-    PtyOutput { pty_id: String, data: Vec<u8> },
-    SessionStatusChanged { session_id: Uuid, status: SessionStatus },
-    RateLimitDetected { session_id: Uuid, matched_pattern: String },
-    SessionStopped { session_id: Uuid, exit_code: Option<i32> },
-    WorkspaceUpdated { workspace_id: Uuid },
-    DaemonHealth { status: DaemonHealthStatus },
-}
-```
-
-### 6.4 `CredentialStore` Trait
-
-```rust
-// In: crates/forge-daemon/src/account/credential_store.rs
-
-pub trait CredentialStore: Send + Sync {
-    fn set(&self, service: &str, account: &str, secret: &str) -> Result<()>;
-    fn get(&self, service: &str, account: &str) -> Result<Option<String>>;
-    fn delete(&self, service: &str, account: &str) -> Result<()>;
-}
-```
-
-The `service` name for FORGE entries in the OS keychain must be: `"forge.account.{provider_slug}"` (e.g. `"forge.account.claude_code"`). The key is stored as the secret, the account label as the OS account name.
-
-## 7. Coding Conventions
-
-- **Naming:** PascalCase for types, snake_case for functions/variables, SCREAMING_SNAKE for consts
-- **Error handling:** All fallible functions return `anyhow::Result` (daemon) or `Result<T, ForgeError>` (forge-shared); never `panic!` outside of `unreachable!` for provably-impossible states
-- **Async:** Tokio runtime, single-threaded `LocalSet` is forbidden; use `#[tokio::main(flavor = "multi_thread")]`
-- **Logging:** Use `forge_log!` macro, never `println!` or `eprintln!` (those bypass redaction). The only `println!` exception is the CLI's own output rendering.
-- **Tests:** Every public function in `forge-daemon` should have at least one integration test exercising it through the IPC layer (not direct calls). Unit tests are fine for pure logic.
-- **No `unwrap()` in non-test code.** Use `?` with `.context(...)` instead.
+- **OAuth sign-in (Codex real PKCE, Claude stub)**: `IpcRequest::BeginOAuth` / `CompleteOAuth` / `CancelOAuth` plus `IpcResponse::OAuthStarted` / `OAuthAccount` give the GUI / CLI a way to add an account by signing in to a provider instead of pasting an API key. The daemon binds a per-flow local HTTP callback server on `127.0.0.1:0`, builds the provider auth URL (Codex: real PKCE against `https://auth.openai.com/authorize` with the public `app_EMoamEEZ73f0CkXaXp7hrann` client id; Claude: documented stub that points the user at `https://console.anthropic.com/settings/keys` because Anthropic does not currently publish a public OAuth handshake), drives the in-flight state machine, and on success persists the new account in the OS keychain via `AccountManager::add_account_raw`. The Codex token exchange now correctly echoes the dynamically-bound `redirect_uri` (this was hardcoded to `http://127.0.0.1:0/callback` in the prior session; fixed 2026-06-16b). The GUI surfaces OAuth via a 'Sign in with...' section in `AccountListModal` that opens a new `OAuthFlowModal` (idle -> preparing -> awaiting_browser -> completing -> success/error), with the system browser launched via `tauri-plugin-shell` `Shell::open`. The CLI adds `forge account login --provider <Codex|ClaudeCode|Custom> --label <name>` and `forge account logout <account_id>` (uses the `webbrowser` crate on the CLI side). Covered by 3 round-trip cases in `crates/forge-shared/tests/protocol.rs` (`BeginOAuth` request, `CompleteOAuth` request, `OAuthStarted` response) and 3 end-to-end tests in `crates/forge-daemon/tests/oauth_smoke.rs` (Codex URL hits `auth.openai.com` with the public client id and a real callback port; Claude URL hits `console.anthropic.com`; `CancelOAuth` removes the in-flight flow so the next `CompleteOAuth` for the same `state` fails with an `Error`, and a second `CancelOAuth` is idempotent).
+- **Settings modal wired to the settings icon**: clicking the gear icon in the left sidebar opens `SettingsModal` (theme, default_provider, default_account_id, log_level, scrollback_lines, confirm_session_stop, telemetry, auto_update). DB-backed via `IpcRequest::GetSettings` / `UpdateSettings` and the `app_settings` table; the modal always re-sends `telemetry: 'off'` on save (per `agents.md` section 9 rule 6) so an accidental edit cannot enable telemetry. Unknown keys are surfaced as a read-only JSON block. The two new Tauri commands are `get_settings` and `update_settings` in `apps/FORGE-app/src-tauri/src/commands.rs`; the React side calls them via `tauriApi.getSettings()` / `tauriApi.updateSettings()` in `apps/FORGE-app/src/lib/tauri.ts`.
+
+- **Session delete (2026-07-02)**: `IpcRequest::DeleteSession` stops a running session, removes its scrollback file, in-memory entry, and DB rows (`session_states` cascades). Exposed as the `delete_session` Tauri command and wired to the GUI session sidebar. `SessionManager::remove_workspace_sessions` runs after `DeleteWorkspace` so deleted workspaces no longer leave live sessions in daemon memory. **Bug fix**: the SQLite pool now sets `PRAGMA foreign_keys = ON` (`.foreign_keys(true)` in `db/mod.rs`); every `ON DELETE CASCADE` in the schema was previously inert, so workspace deletion orphaned session rows. Covered by 3 new tests in `session_smoke.rs`, `delete_session_end_to_end` in `ipc_smoke.rs`, and a `DeleteSession` round-trip in `protocol.rs`.
+- **CLI output contract (2026-07-02)**: `Renderer::write` emits only on the `--json` path. It previously also pretty-printed the JSON blob in human mode, duplicating every command's human output. The three `cli_smoke` tests that asserted on that leak now pass `--json` explicitly.
+- **GUI (Phase 2-4, 2026-07-02)**: the Tauri + React app is functional, not pending. Design tokens live in `src/index.css` (Tailwind v4 `@theme`; no `tailwind.config.js`). Shell = `WorkspaceRail` (icon rail) + `SessionSidebar` (rename via double-click, delete, start/stop/restart, pinned-first ordering) + split-pane terminal canvas + `StatusBar` (daemon health from `IpcEvent::DaemonHealth`). `CommandPalette` on Ctrl+P fuzzy-matches workspaces/sessions/commands (FR-SEARCH-02/03). `SwitchAccountModal` restarts a session on another account; the rate-limit toast's "Switch account" action opens it (store `accountSwitchTarget`). `OnboardingWizard` is mounted on first run when the daemon is connected and there are no workspaces or accounts; it checks local CLIs, lets the user add an account, and creates the first workspace (FR-OB-02). `TerminalPane` routes input through a `ptyIdRef` (input survives session restarts), propagates pane resizes to the daemon via `PtyResize` (ResizeObserver), and replays scrollback on reattach. Modals share `components/ui/Modal.tsx`; modals that load or reset state are mounted conditionally instead of resetting in effects (eslint react-hooks/set-state-in-effect). The daemon-event listener registers once behind a module flag so StrictMode/reconnects don't double-write PTY output. The store retries `initialize()` every 3s (via `is_daemon_running`) while the sidecar daemon boots.
+
+Feature batch (2026-07-02, second pass) — all 12 tracked features implemented:
+- **Workspace env vars**: `IpcRequest::SetWorkspaceEnvVars` / `GetWorkspaceEnvVars` + `IpcResponse::WorkspaceEnvVars`. One JSON blob per workspace in the OS keychain (`FORGE.workspace-env.{workspace_id}`, never SQLite per PRD §15.7), injected into the PTY env at session start; a same-named account credential wins over the workspace var. GUI editor = `WorkspaceEnvModal` (opened from the session sidebar "Env" button). Covered by daemon smoke tests.
+- **Git worktree integration**: `CreateSessionPayload.git_worktree: Option<String>`; the daemon creates `{data_dir}/worktrees/{session_id}` via `git worktree add -b` (fallback to plain `add` when the branch exists) and points the PTY working directory at it. Non-git roots degrade gracefully. GUI: optional "Git worktree branch" field in `NewSessionModal`; `TerminalPane` shows the current branch (from the `git_branch` Tauri command) in the pane header.
+- **Snapshots (restore + GUI)**: `IpcRequest::RestoreSnapshot`; GitStash snapshots store `stash:<sha>` (via `git stash create` + `git stash store`) or `head:<sha>` on a clean tree, metadata-only on non-git roots. GUI = `SnapshotsModal` (create / list / restore with inline overwrite warning / delete) from the session sidebar.
+- **Auto-account fallback switching**: daemon supervisor listens for `RateLimitDetected`; when the `auto_switch_accounts` setting is `on` it picks a fallback account for the provider, calls switch_account, and emits `IpcEvent::AccountAutoSwitched { session_id, to_account, to_label }`. Opt-in checkbox in `SettingsModal` (Accounts section); the GUI store shows a success toast on the event.
+- **Process monitor panel (GUI)**: `ProcessMonitorPanel` (Ctrl+Shift+M or palette) — per-session PID / CPU / memory with a 60-sample sparkline fed by `ResourceSnapshotTaken` events (store keeps `resources[sessionId]` capped at 60 points).
+- **Token usage / cost panel (GUI)**: `UsagePanel` (Ctrl+Shift+U or palette) — per-session, per-label token counts from `TokenUsageUpdated` events, with an optional cost column driven by the `token_price_per_million` setting (0 hides cost).
+- **Session duplicate**: copy button in the session sidebar clones name/provider/account/command/args/cwd (pinned false, worktree intentionally not copied).
+- **Desktop notifications**: store's `notifyIfBackground` uses `@tauri-apps/plugin-notification` for SessionStopped and RateLimitDetected when the window is unfocused; permission is requested lazily and errors are swallowed.
+- **Onboarding wizard**: `OnboardingWizard` mounts when the daemon is connected and there are zero workspaces + zero accounts: detect CLIs (`detect_clis` command) → add account → create first workspace.
+- **System tray + close-to-tray**: `tray-icon` feature in the Tauri crate; window close hides to tray (`api.prevent_close()`), tray menu restores/quits. Tray id `forge-tray` in `lib.rs`.
+- **Auto-update wiring**: `tauri-plugin-updater` with pubkey in `tauri.conf.json` (private key kept out of the repo at `~/.tauri/forge.key`), GitHub `latest.json` endpoint, `createUpdaterArtifacts`; `check_for_updates` / `install_update` commands surfaced in `SettingsModal` (Updates section).
+- **TUI Phase 7 (live PTY rendering)**: `forge-tui` rewritten around a persistent IPC connection — a reader task routes responses by correlation id and fans `IpcEvent`s to the UI loop. The selected session attaches via `PtyGetScrollback` + `PtyResize`, output streams through a `vt100` parser rendered as styled ratatui lines, and input mode (Enter on a session) forwards keystrokes as PTY bytes (Ctrl+Q leaves input mode). Auto re-attach on restart (new pty id), detach on stop, pane-size changes propagate `PtyResize`. Keys: Tab focus, ↑↓ move, Enter attach, s/x/r start/stop/restart, q quit. 6 unit tests (selection, key-byte mapping, vt100 render smoke).
+
+Still pending:
+- Homebrew / winget PR automation is not fully wired. `.github/workflows/release-brew-winget.yml` now publishes release checksums for package-manager handoff, but external tap/winget repository targets and credentials still need a product decision before it can open PRs automatically.
+
+Release workflows (2026-07-02): `.github/workflows/release-gui.yml` builds Tauri GUI bundles on Windows / macOS / Linux, stages the matching `forge-daemon` binary as a release artifact, and uploads assets on `v*` tags. `.github/workflows/release-brew-winget.yml` downloads release assets and uploads `SHA256SUMS.txt` for package-manager manifests. Both workflow YAML files parse locally with PyYAML.
+
+Phase 8 npm packaging is now done: `npm/forge-cli/`, `npm/forge-tui/`, and 14 `npm/platforms/forge-*-*/` packages are scaffolded with `package.json`, `bin/`, and an `install.js` postinstall hook. `scripts/build-npm-packages.sh` honors `TARGETS` and stages the requested platform binaries; `.github/workflows/release-npm.yml` builds platform families on native runners (Linux uses `cross`, Windows/macOS use `cargo`) and merges artifacts before publish; `scripts/publish-npm.sh` publishes platform packages before the two root packages. `.github/workflows/ci.yml` runs the `npx @forge-agent/cli forge doctor` smoke test on Linux x64 and Windows x64. End-to-end verified locally: a real `npm install` of the packed `.tgz` artifacts correctly extracts the platform package and the install.js postinstall copies the binary into the root packages `bin/`. See `npm/README.md` for the full layout. Cross-platform IPC transport (added 2026-06-16) means the Linux / macOS platform packages are no longer blocked at runtime by Windows-only named pipes.
+
+Test counts (last green run, Windows, 2026-07-02): 267 total tests passing across the workspace (265 prior + `pty_command_env_is_allowlisted` compiled in the daemon lib and main test binaries). Breakdown: 155 daemon integration tests across 17 suites (all 17 use the cross-platform `common` fixture: the existing 16 suites plus the new `oauth_smoke.rs` 3 covering `BeginOAuth` for Codex + ClaudeCode and `CancelOAuth` removing the in-flight flow), 70 daemon lib unit tests, 70 daemon main unittests, 15 `forge-shared` tests (12 prior + 3 new `BeginOAuth` / `CompleteOAuth` / `OAuthStarted` round-trip cases in `tests/protocol.rs`), 19 `forge-cli` tests (16 prior + 3 new CLI-side `daemon ping` / `daemon stop --json` smoke tests in `tests/cli_smoke.rs`), and the 2 npm install.js smoke tests. The `unix_ipc_smoke.rs` suite is `cfg(unix)`-gated (2 tests) and runs on Linux CI. `cargo fmt --all -- --check` clean. `cargo check -p forge-shared -p forge-cli -p forge-tui --target x86_64-unknown-linux-gnu` clean. The daemon crate itself does not cross-compile locally because `libsqlite3-sys` needs `x86_64-linux-gnu-gcc` on the build host; CI runners have it.
 
 ---
 
@@ -764,7 +105,7 @@ The `service` name for FORGE entries in the OS keychain must be: `"forge.account
 1. Add the variant to `IpcRequest` and the matching `IpcResponse` (if any) in `forge-shared/src/ipc/mod.rs`.
 2. Add a unit test for the round-trip in `crates/forge-shared/tests/protocol.rs`.
 3. Add the routing arm in `crates/forge-daemon/src/ipc/server.rs` `handle_connected` match.
-4. If the request is mutating and the GUI/TUI uses it: add a Tauri command in `apps/forge-app/src-tauri/commands.rs` that calls the IPC client.
+4. If the request is mutating and the GUI/TUI uses it: add a Tauri command in `apps/FORGE-app/src-tauri/commands.rs` that calls the IPC client.
 5. Add a `*_smoke` integration test that exercises it through the pipe.
 
 ### "Add a new agent provider"
@@ -820,7 +161,7 @@ cargo test --workspace
 cargo run -p forge-daemon
 
 # Run the GUI in dev mode
-cd apps/forge-app && pnpm install && pnpm tauri dev
+cd apps/FORGE-app && pnpm install && pnpm tauri dev
 
 # Build the TUI
 cargo run -p forge-tui
@@ -865,7 +206,7 @@ Migrations live in `/migrations/` numbered sequentially: `0001_initial.sql`, `00
 
 (See also section 12.) Beyond the code steps:
 
-- Add a `provider_icons/your_provider.svg` asset in `apps/forge-app/src/assets/`.
+- Add a `provider_icons/your_provider.svg` asset in `apps/FORGE-app/src/assets/`.
 - Update the provider picker UI in `NewSessionModal` to list the new provider.
 - Add a section to `PRD.md` documenting the provider's quirks (auth method, spawn flags, output expectations).
 - The PR description must call out any new credentials the daemon needs to read from the keychain.
@@ -886,6 +227,12 @@ Migrations live in `/migrations/` numbered sequentially: `0001_initial.sql`, `00
 
 ## Changelog
 
+- **2026-07-02**: Cleanup + GUI completion pass. (1) `DeleteSession` across the stack: IPC variant, `SessionManager::delete_session`, server routing, `delete_session` / `rename_session` / `delete_workspace` Tauri commands, GUI wiring. (2) `PRAGMA foreign_keys` enabled on the SQLite pool — the schema's `ON DELETE CASCADE` clauses never fired before; `remove_workspace_sessions` also clears daemon memory after workspace deletion. (3) CLI `Renderer::write` is now JSON-only (human mode previously printed each command's output twice). (4) GUI redesigned to the PRD §13.10 design system: token-based dark theme, workspace rail, session sidebar with rename/delete, terminal pane header with per-session account switcher, command palette (Ctrl+P), status bar with daemon health, toast actions (rate-limit → switch account), empty-state onboarding. Fixed stale-`ptyId` input routing and missing PTY resize propagation in `TerminalPane`. (5) Repo cruft removed: `test-debug3/`, root log files, stale handoff doc, Vite template assets (`App.css`, `hero.png`, `react.svg`, `vite.svg`), unused v3 `tailwind.config.js`; `.gitignore` casing fixed to `apps/FORGE-app`. (6) Clippy clean across the workspace (`--fix` applied; ratatui `f.area()` migration). (7) PTY spawn now clears inherited environment and forwards only an allowlist plus explicit FORGE env, matching security rule 9.5.
+
+- **2026-06-16b**: OAuth sign-in foundation: `IpcRequest::BeginOAuth` / `CompleteOAuth` / `CancelOAuth` plus `IpcResponse::OAuthStarted` / `OAuthAccount`. Codex gets a real PKCE flow against `https://auth.openai.com/authorize` (public client id `app_EMoamEEZ73f0CkXaXp7hrann`); Claude Code is a documented stub that points the user at `https://console.anthropic.com/settings/keys` because Anthropic does not currently publish a public OAuth handshake. The local-loopback callback server lives in `crates/forge-daemon/src/oauth/server.rs`; the per-provider URL/exchange logic in `oauth/codex.rs` and `oauth/claude.rs`. **Bug fix**: `codex::exchange_code` previously hardcoded `redirect_uri = "http://127.0.0.1:0/callback"` in the token-exchange POST, which would have failed because the authorize step used the real dynamic port. The `redirect_uri` now flows through `PendingFlow` and is echoed back byte-for-byte. The GUI exposes a "Sign in with..." section inside `AccountListModal` (Codex + Claude Code buttons) that opens `OAuthFlowModal` and uses `tauri-plugin-shell` to launch the system browser. The CLI adds `forge account login --provider <Codex|ClaudeCode|Custom> --label <name>` and `forge account logout <account_id>` (uses the `webbrowser` crate). The gear icon in the left sidebar now opens a real `SettingsModal` (theme, default_provider, default_account_id, log_level, scrollback_lines, confirm_session_stop, telemetry, auto_update) backed by the DB; telemetry is always re-sent as `off` on save. Test counts: 260 (155 daemon integration across 17 suites including the new `oauth_smoke.rs`, 69 daemon lib unit tests, 69 daemon main unittests, 15 `forge-shared` tests including 3 new OAuth round-trip cases, 19 `forge-cli` tests, 2 npm install.js smoke tests). `cargo fmt --all -- --check` clean. `cargo check -p forge-shared -p forge-cli -p forge-tui --target x86_64-unknown-linux-gnu` clean.
+
+
+- **2026-06-16**: System-tray v1 foundation landed. Added `IpcRequest::DaemonPing` + `IpcRequest::DaemonShutdown` and `IpcResponse::Pong { started_at_ms }` in `forge-shared::ipc`; the daemon's `IpcServer` now owns a `watch::channel` for shutdown signaling with a `ShutdownHandle` accessor, and the `run()` loop does `tokio::select!` on the shutdown receiver + `listener.accept()`. The `DaemonShutdown` handler flushes active scrollback, stops every Running session, then sends the signal and replies `Success` so the client gets confirmation before the listener disappears. CLI gains `forge daemon ping` (human + `--json`), and `forge daemon start` spawns the daemon detached (Windows: `CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW`; Unix: `libc::setsid()` in `pre_exec`) so it survives the CLI exiting. `forge daemon stop` now tries the clean IPC path first and falls back to `taskkill` / `pkill` only if the handshake fails. New tests: `daemon_lifecycle_smoke.rs` (3), CLI `daemon_*` cases in `cli_smoke.rs` (3), and `DaemonPing` / `Pong` round-trips in `tests/protocol.rs` (3). Bumped test count from 245 → 254. `cargo fmt` clean, `cargo check` for `forge-shared` / `forge-cli` / `forge-tui` on `x86_64-unknown-linux-gnu` clean.
 - **2026-06-15**: Verified baseline against `cargo test -p forge-daemon` (111 tests passing across 12 integration suites + 2 unittests). Corrected the "Current Verified State" block in this document: snapshot code (`SnapshotManager`, IPC routes `CreateSnapshot` / `ListSnapshots` / `GetSnapshot` / `DeleteSnapshot`) is implemented and exercised by `tests/snapshot_smoke.rs` — the prior "still pending" entry was stale. Bumped test count from 109 → 111.
 - **2026-06-14**: Fixed `IpcRequest::ProviderType::Custom` not being registered in `forge-daemon` provider registry, which caused the new `scrollback_smoke` e2e test to panic at session creation. Switched the test to `ProviderType::ClaudeCode` (registered) while still overriding the spawn command/args. Added `SessionManager::flush_active_scrollback` and a 30s periodic task in `main.rs` to flush active session scrollbacks to disk between explicit stops, with a unit test for the no-active-sessions early-return path in `tests/session_smoke.rs::flush_active_scrollback_is_a_noop_when_no_active_sessions`. Final test counts: 109 daemon + 9 CLI tests, all green. 3/3 stable runs of `ipc_smoke` and `scrollback_smoke`.
 

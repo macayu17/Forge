@@ -2,7 +2,7 @@
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "FORGE",
   "version": "0.1.0",
-  "identifier": "com.tauri.dev",
+  "identifier": "com.forge-agent.forge",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:5173",
@@ -26,6 +26,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -35,6 +36,14 @@
     ],
     "android": {
       "debugApplicationIdSuffix": ".debug"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDMxQjVDNDExOUEwNkMyQUIKUldTcndnYWFFY1MxTWVzamtnL1ZoaWlKUjJVdU9KTFE2SER4VkdvdFlibUd5R0xIWi9mMDRBS1oK",
+      "endpoints": [
+        "https://github.com/macayu17/Forge/releases/latest/download/latest.json"
+      ]
     }
   }
 }

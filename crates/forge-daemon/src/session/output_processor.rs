@@ -53,10 +53,7 @@ impl OutputProcessor {
     /// Build a new processor from a provider's pattern sets. Both
     /// `rate_limit_patterns` and `token_usage_patterns` are copied into
     /// the processor so the caller can drop the originals.
-    pub fn new(
-        rate_limit_patterns: &[&str],
-        token_usage_patterns: &[TokenUsagePattern],
-    ) -> Self {
+    pub fn new(rate_limit_patterns: &[&str], token_usage_patterns: &[TokenUsagePattern]) -> Self {
         let compiled_token_patterns = token_usage_patterns
             .iter()
             .filter_map(|p| match Regex::new(&p.pattern) {
@@ -66,11 +63,12 @@ impl OutputProcessor {
                     capture_group: p.capture_group,
                 }),
                 Err(e) => {
-                    tracing::warn!(
-                        label = %p.label,
-                        pattern = %p.pattern,
-                        error = %e,
-                        "skipping invalid token-usage pattern"
+                    crate::forge_log!(
+                        warn,
+                        "skipping invalid token-usage pattern: label={} pattern={} error={}",
+                        p.label,
+                        p.pattern,
+                        e
                     );
                     None
                 }
@@ -111,16 +109,15 @@ impl OutputProcessor {
         // caller can query the most recent snapshot via
         // [`OutputProcessor::last_token_counts`].
         for p in &self.compiled_token_patterns {
-            if let Some(caps) = p.regex.captures(&text) {
-                if let Some(m) = caps.get(p.capture_group) {
-                    if let Ok(n) = m.as_str().replace('_', "").parse::<u64>() {
-                        self.last_token_counts.insert(p.label.clone(), n);
-                        return OutputEvent::TokenUsage {
-                            label: p.label.clone(),
-                            count: n,
-                        };
-                    }
-                }
+            if let Some(caps) = p.regex.captures(&text)
+                && let Some(m) = caps.get(p.capture_group)
+                && let Ok(n) = m.as_str().replace('_', "").parse::<u64>()
+            {
+                self.last_token_counts.insert(p.label.clone(), n);
+                return OutputEvent::TokenUsage {
+                    label: p.label.clone(),
+                    count: n,
+                };
             }
         }
 

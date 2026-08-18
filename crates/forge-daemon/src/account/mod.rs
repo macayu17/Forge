@@ -10,8 +10,8 @@ use forge_shared::types::{
     provider::{CredentialInjection, ProviderType},
 };
 
-use crate::db::Database;
 use self::credential_store::CredentialStore;
+use crate::db::Database;
 
 /// Manages account credentials securely.
 pub struct AccountManager {
@@ -26,10 +26,20 @@ impl AccountManager {
             credential_store,
         }
     }
+    /// Borrow the underlying credential store. Used by the OAuth
+    /// manager (which lives in a separate module) to persist the
+    /// tokens it just exchanged. Returns a `&dyn` so callers do
+    /// not have to know the concrete store type.
+    pub fn credential_store(&self) -> &dyn CredentialStore {
+        &*self.credential_store
+    }
 
-    /// Add a new account.
-    pub async fn add_account(
-        &self,
+    /// Add a new account. Static variant used by the OAuth
+    /// manager (which holds the database and credential store
+    /// separately) and by the IPC `AddAccount` handler.
+    pub async fn add_account_raw(
+        db: &Database,
+        credential_store: &dyn CredentialStore,
         label: String,
         provider: ProviderType,
         api_key: String,
@@ -38,7 +48,7 @@ impl AccountManager {
         let credential_ref = format!("FORGE.account.{:?}.{}", provider, id);
 
         // Store in OS keychain FIRST
-        self.credential_store
+        credential_store
             .set(&credential_ref, &id.to_string(), &api_key)
             .context("Failed to store credential in OS keychain")?;
 
@@ -54,15 +64,23 @@ impl AccountManager {
         };
 
         // Store metadata in SQLite
-        if let Err(e) = self.db.insert_account(&account).await {
+        if let Err(e) = db.insert_account(&account).await {
             // Rollback keychain if DB fails
-            let _ = self
-                .credential_store
-                .delete(&account.credential_ref, &id.to_string());
+            let _ = credential_store.delete(&account.credential_ref, &id.to_string());
             return Err(e).context("Failed to store account metadata in database");
         }
 
         Ok(account)
+    }
+
+    /// Add a new account.
+    pub async fn add_account(
+        &self,
+        label: String,
+        provider: ProviderType,
+        api_key: String,
+    ) -> Result<Account> {
+        Self::add_account_raw(&self.db, &*self.credential_store, label, provider, api_key).await
     }
 
     /// Delete an account.
@@ -144,6 +162,81 @@ impl AccountManager {
             key: env_var_key,
             value: secret,
         }))
+    }
+
+    /// Pick the next fallback account for a provider: active accounts
+    /// ordered by `fallback_order` then `added_at`, excluding the one
+    /// that just hit its limit. Returns `None` when there is nothing
+    /// to switch to.
+    pub async fn pick_fallback_account(
+        &self,
+        provider: ProviderType,
+        exclude: Option<Uuid>,
+    ) -> Result<Option<Account>> {
+        let mut candidates: Vec<Account> = self
+            .db
+            .list_accounts()
+            .await?
+            .into_iter()
+            .filter(|a| a.provider == provider && a.is_active && Some(a.id) != exclude)
+            .collect();
+        candidates.sort_by(|a, b| {
+            a.fallback_order
+                .cmp(&b.fallback_order)
+                .then(a.added_at.cmp(&b.added_at))
+        });
+        Ok(candidates.into_iter().next())
+    }
+
+    // --- Workspace environment variables ---
+    //
+    // Stored as one JSON blob per workspace in the OS keychain, never
+    // in SQLite (PRD §15.7). The keychain entry name is derived from
+    // the workspace id, so no DB column is needed.
+
+    fn workspace_env_ref(workspace_id: Uuid) -> String {
+        format!("FORGE.workspace-env.{}", workspace_id)
+    }
+
+    /// Replace the environment variables for a workspace. An empty
+    /// map removes the keychain entry entirely.
+    pub fn set_workspace_env(
+        &self,
+        workspace_id: Uuid,
+        env: &std::collections::HashMap<String, String>,
+    ) -> Result<()> {
+        let entry = Self::workspace_env_ref(workspace_id);
+        if env.is_empty() {
+            let _ = self
+                .credential_store
+                .delete(&entry, &workspace_id.to_string());
+            return Ok(());
+        }
+        let blob = serde_json::to_string(env)?;
+        self.credential_store
+            .set(&entry, &workspace_id.to_string(), &blob)
+            .context("Failed to store workspace env vars in OS keychain")
+    }
+
+    /// Read the environment variables for a workspace. Missing entry
+    /// or an unparsable blob both yield an empty map.
+    pub fn get_workspace_env(
+        &self,
+        workspace_id: Uuid,
+    ) -> std::collections::HashMap<String, String> {
+        let entry = Self::workspace_env_ref(workspace_id);
+        match self.credential_store.get(&entry, &workspace_id.to_string()) {
+            Ok(Some(blob)) => serde_json::from_str(&blob).unwrap_or_default(),
+            _ => Default::default(),
+        }
+    }
+
+    /// Remove the env-var keychain entry for a deleted workspace.
+    pub fn delete_workspace_env(&self, workspace_id: Uuid) {
+        let entry = Self::workspace_env_ref(workspace_id);
+        let _ = self
+            .credential_store
+            .delete(&entry, &workspace_id.to_string());
     }
 
     /// Creates a masked version of a key (e.g. `sk-ant-...7x2F`)

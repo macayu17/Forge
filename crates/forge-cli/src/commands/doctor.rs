@@ -32,7 +32,7 @@ pub async fn run(renderer: &Renderer) -> Result<()> {
     checks.push(check_data_dir());
 
     // 4. Daemon IPC (best-effort, not fatal here)
-    checks.push(check_daemon_ipc());
+    checks.push(check_daemon_ipc().await);
 
     // Render
     let mut failed = 0;
@@ -64,7 +64,11 @@ pub async fn run(renderer: &Renderer) -> Result<()> {
 
 fn check_daemon_binary() -> Check {
     let name = "forge-daemon binary";
-    let path = if cfg!(windows) { "forge-daemon.exe" } else { "forge-daemon" };
+    let path = if cfg!(windows) {
+        "forge-daemon.exe"
+    } else {
+        "forge-daemon"
+    };
     let candidates = [
         std::env::current_dir()
             .ok()
@@ -126,21 +130,40 @@ fn check_data_dir() -> Check {
     }
 }
 
-fn check_daemon_ipc() -> Check {
-    use tokio::net::windows::named_pipe::ClientOptions;
-    let pipe =
-        std::env::var("FORGE_PIPE_NAME").unwrap_or_else(|_| crate::ipc_client::DEFAULT_PIPE.to_string());
-    let res = ClientOptions::new().open(&pipe);
+async fn check_daemon_ipc() -> Check {
+    use forge_shared::ipc::transport::resolve_pipe_name;
+    let addr = resolve_pipe_name();
+    let res = daemon_ipc_probe(&addr).await;
     match res {
         Ok(_) => Check {
             name: "daemon IPC".to_string(),
             status: CheckStatus::Ok,
-            message: format!("pipe {} reachable", pipe),
+            message: format!("address {} reachable", addr),
         },
         Err(_) => Check {
             name: "daemon IPC".to_string(),
             status: CheckStatus::Warn,
-            message: format!("pipe {} not reachable; start the daemon with `forge daemon start`", pipe),
+            message: format!(
+                "address {} not reachable; start the daemon with `forge daemon start`",
+                addr
+            ),
         },
+    }
+}
+
+/// Cross-platform probe for whether the daemon IPC address is reachable.
+/// Returns `Ok(())` if a connection attempt succeeds, `Err(())` otherwise.
+/// Used by `check_daemon_ipc` so the doctor command works on Windows
+/// (named pipe), macOS, and Linux (Unix domain socket).
+async fn daemon_ipc_probe(addr: &str) -> Result<(), ()> {
+    #[cfg(windows)]
+    {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        ClientOptions::new().open(addr).map(|_| ()).map_err(|_| ())
+    }
+    #[cfg(unix)]
+    {
+        use tokio::net::UnixStream;
+        UnixStream::connect(addr).await.map(|_| ()).map_err(|_| ())
     }
 }

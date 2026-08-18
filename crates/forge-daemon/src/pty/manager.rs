@@ -1,11 +1,26 @@
 use anyhow::{Context, Result};
-use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize as PortablePtySize};
+use portable_pty::{CommandBuilder, MasterPty, PtySize as PortablePtySize, native_pty_system};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
-use tokio::sync::{broadcast, Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, broadcast};
 use uuid::Uuid;
+
+const PTY_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "SystemRoot",
+    "WINDIR",
+    "ComSpec",
+    "HOME",
+    "USERPROFILE",
+    "SHELL",
+    "USER",
+    "USERNAME",
+    "TMP",
+    "TEMP",
+];
 
 /// Terminal dimensions.
 #[derive(Debug, Clone, Copy)]
@@ -16,7 +31,10 @@ pub struct PtySize {
 
 impl Default for PtySize {
     fn default() -> Self {
-        PtySize { cols: 120, rows: 40 }
+        PtySize {
+            cols: 120,
+            rows: 40,
+        }
     }
 }
 
@@ -38,9 +56,7 @@ pub struct PtyHandle {
 
 impl std::fmt::Debug for PtyHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PtyHandle")
-            .field("id", &self.id)
-            .finish()
+        f.debug_struct("PtyHandle").field("id", &self.id).finish()
     }
 }
 
@@ -50,6 +66,12 @@ impl std::fmt::Debug for PtyHandle {
 /// It only knows about PTY processes and their I/O.
 pub struct PtyManager {
     handles: Arc<RwLock<HashMap<String, Arc<PtyHandle>>>>,
+}
+
+impl Default for PtyManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PtyManager {
@@ -83,6 +105,7 @@ impl PtyManager {
             .map_err(|e| anyhow::anyhow!("Failed to open PTY: {}", e))?;
 
         let mut cmd = CommandBuilder::new(command);
+        apply_clean_environment(&mut cmd);
         for arg in args {
             cmd.arg(arg);
         }
@@ -133,7 +156,7 @@ impl PtyManager {
             let mut reader = match reader_handle.master.blocking_lock().try_clone_reader() {
                 Ok(r) => r,
                 Err(e) => {
-                    tracing::error!("Failed to clone PTY reader: {}", e);
+                    crate::forge_log!(error, "Failed to clone PTY reader: {}", e);
                     return;
                 }
             };
@@ -143,7 +166,7 @@ impl PtyManager {
                 match reader.read(&mut buf) {
                     Ok(0) => {
                         // EOF — process exited
-                        tracing::info!(pty_id = %reader_handle.id, "PTY reader EOF");
+                        crate::forge_log!(info, "PTY reader EOF: {}", reader_handle.id);
                         break;
                     }
                     Ok(n) => {
@@ -168,7 +191,7 @@ impl PtyManager {
                         let _ = reader_handle.output_tx.send(data);
                     }
                     Err(e) => {
-                        tracing::error!(pty_id = %reader_handle.id, "PTY read error: {}", e);
+                        crate::forge_log!(error, "PTY read error: {} ({})", reader_handle.id, e);
                         break;
                     }
                 }
@@ -190,9 +213,7 @@ impl PtyManager {
             .context(format!("PTY not found: {}", pty_id))?;
 
         let mut writer = handle.writer.lock().await;
-        writer
-            .write_all(data)
-            .context("Failed to write to PTY")?;
+        writer.write_all(data).context("Failed to write to PTY")?;
         writer.flush().context("Failed to flush PTY writer")?;
         Ok(())
     }
@@ -292,11 +313,7 @@ impl PtyManager {
     }
 
     /// Flush scrollback buffer to disk for a given PTY.
-    pub async fn flush_scrollback_to_disk(
-        &self,
-        pty_id: &str,
-        path: &Path,
-    ) -> Result<()> {
+    pub async fn flush_scrollback_to_disk(&self, pty_id: &str, path: &Path) -> Result<()> {
         let handles = self.handles.read().await;
         let handle = handles
             .get(pty_id)
@@ -316,11 +333,7 @@ impl PtyManager {
     ///
     /// If the file does not exist, this is a no-op. If the PTY id is
     /// unknown, returns an error.
-    pub async fn restore_scrollback_from_disk(
-        &self,
-        pty_id: &str,
-        path: &Path,
-    ) -> Result<usize> {
+    pub async fn restore_scrollback_from_disk(&self, pty_id: &str, path: &Path) -> Result<usize> {
         let handles = self.handles.read().await;
         let handle = handles
             .get(pty_id)
@@ -346,5 +359,40 @@ impl PtyManager {
                 e
             )),
         }
+    }
+}
+
+fn apply_clean_environment(cmd: &mut CommandBuilder) {
+    cmd.env_clear();
+    for key in PTY_ENV_ALLOWLIST {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn pty_command_env_is_allowlisted() {
+        let mut cmd = CommandBuilder::new("dummy");
+        apply_clean_environment(&mut cmd);
+        cmd.env("TERM", "xterm-256color");
+
+        let allowed: HashSet<String> = PTY_ENV_ALLOWLIST
+            .iter()
+            .map(|s| s.to_ascii_uppercase())
+            .chain(std::iter::once("TERM".to_string()))
+            .collect();
+        let leaked: Vec<String> = cmd
+            .iter_full_env_as_str()
+            .map(|(k, _)| k.to_ascii_uppercase())
+            .filter(|k| !allowed.contains(k))
+            .collect();
+
+        assert!(leaked.is_empty(), "unexpected env keys leaked: {leaked:?}");
     }
 }

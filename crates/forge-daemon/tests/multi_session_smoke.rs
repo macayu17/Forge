@@ -44,10 +44,7 @@ fn session_payload(workspace_id: Uuid, name: &str, marker: &str) -> CreateSessio
         command: Some("cmd.exe".into()),
         args: Some(vec![
             "/C".into(),
-            format!(
-                "echo {} & ping -n 30 127.0.0.1 >NUL",
-                marker
-            ),
+            format!("echo {} & ping -n 30 127.0.0.1 >NUL", marker),
         ]),
         working_directory: None,
         git_worktree: None,
@@ -56,11 +53,7 @@ fn session_payload(workspace_id: Uuid, name: &str, marker: &str) -> CreateSessio
 }
 
 async fn create_workspace(pipe: &str, name: &str) -> Uuid {
-    let resp = common::call(
-        pipe,
-        IpcRequest::CreateWorkspace(ws_payload(name)),
-    )
-    .await;
+    let resp = common::call(pipe, IpcRequest::CreateWorkspace(ws_payload(name))).await;
     match resp {
         IpcResponse::Workspace(ws) => ws.id,
         other => panic!("CreateWorkspace: {:?}", other),
@@ -98,7 +91,13 @@ async fn session_status(pipe: &str, session_id: Uuid) -> SessionStatus {
 }
 
 async fn scrollback_contains(pipe: &str, pty_id: &str, marker: &str) -> bool {
-    let resp = common::call(pipe, IpcRequest::PtyGetScrollback { pty_id: pty_id.to_string() }).await;
+    let resp = common::call(
+        pipe,
+        IpcRequest::PtyGetScrollback {
+            pty_id: pty_id.to_string(),
+        },
+    )
+    .await;
     match resp {
         IpcResponse::Scrollback { data, .. } => {
             data.windows(marker.len()).any(|w| w == marker.as_bytes())
@@ -123,7 +122,13 @@ async fn two_sessions_run_concurrently_in_one_workspace() {
     assert_ne!(s1, s2, "session ids must differ");
 
     // 3. List sessions under the workspace; both must be present.
-    let listed = common::call(&pipe, IpcRequest::ListSessions { workspace_id: ws_id }).await;
+    let listed = common::call(
+        &pipe,
+        IpcRequest::ListSessions {
+            workspace_id: ws_id,
+        },
+    )
+    .await;
     let sessions = match listed {
         IpcResponse::Sessions(s) => s,
         other => panic!("ListSessions: {:?}", other),

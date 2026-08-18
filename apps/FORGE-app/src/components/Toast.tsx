@@ -1,24 +1,42 @@
 import React from 'react';
-import { useToasts } from './toastStore';
+import { X } from 'lucide-react';
+import { useToasts, dismissToast } from './toastStore';
+
+const kindStyles: Record<string, string> = {
+  error: 'border-err/40 text-err',
+  warning: 'border-warn/40 text-warn',
+  success: 'border-ok/40 text-ok',
+  info: 'border-edge text-fg',
+};
 
 export const ToastContainer: React.FC = () => {
   const list = useToasts();
   return (
-    <div className="fixed bottom-4 right-4 z-50 space-y-2 max-w-sm">
+    <div className="fixed bottom-8 right-4 z-50 space-y-2 max-w-sm">
       {list.map((t) => (
         <div
           key={t.id}
-          className={`px-4 py-3 rounded shadow-lg border text-sm ${
-            t.kind === 'error'
-              ? 'bg-red-500/10 border-red-500/40 text-red-200'
-              : t.kind === 'warning'
-                ? 'bg-yellow-500/10 border-yellow-500/40 text-yellow-200'
-                : t.kind === 'success'
-                  ? 'bg-green-500/10 border-green-500/40 text-green-200'
-                  : 'bg-gray-800 border-gray-700 text-gray-100'
-          }`}
+          className={`flex items-center gap-3 bg-panel px-3.5 py-2.5 rounded-md shadow-xl border text-[12.5px] ${kindStyles[t.kind]}`}
         >
-          {t.message}
+          <span className="flex-1">{t.message}</span>
+          {t.action && (
+            <button
+              className="shrink-0 font-semibold text-accent hover:text-fg"
+              onClick={() => {
+                t.action?.onClick();
+                dismissToast(t.id);
+              }}
+            >
+              {t.action.label}
+            </button>
+          )}
+          <button
+            className="shrink-0 text-dim hover:text-fg"
+            onClick={() => dismissToast(t.id)}
+            title="Dismiss"
+          >
+            <X size={13} />
+          </button>
         </div>
       ))}
     </div>

@@ -76,7 +76,11 @@ async fn workspace_roundtrip_preserves_fields() {
     let ws = make_workspace("alpha");
     db.insert_workspace(&ws).await.expect("insert");
 
-    let got = db.get_workspace(ws.id).await.expect("get").expect("present");
+    let got = db
+        .get_workspace(ws.id)
+        .await
+        .expect("get")
+        .expect("present");
     assert_eq!(got.id, ws.id);
     assert_eq!(got.name, ws.name);
     assert_eq!(got.root_directory, ws.root_directory);
@@ -246,5 +250,3 @@ async fn list_session_states_returns_inserted() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
-
-

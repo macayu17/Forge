@@ -1,22 +1,24 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Group, Panel, Separator } from 'react-resizable-panels';
+import { ChevronLeft, ChevronRight, FolderPlus, Search, TerminalSquare } from 'lucide-react';
 import { useStore } from './store';
+import { tauriApi } from './lib/tauri';
 import { TerminalPane } from './components/terminal/TerminalPane';
 import { NewSessionModal } from './components/session/NewSessionModal';
-import { AccountListModal } from './components/account/AccountListModal';
+import { SwitchAccountModal } from './components/session/SwitchAccountModal';
 import { NewWorkspaceModal } from './components/workspace/NewWorkspaceModal';
+import { SnapshotsModal } from './components/workspace/SnapshotsModal';
+import { WorkspaceEnvModal } from './components/workspace/WorkspaceEnvModal';
+import { ProcessMonitorPanel } from './components/monitor/ProcessMonitorPanel';
+import { UsagePanel } from './components/monitor/UsagePanel';
+import { AccountListModal } from './components/account/AccountListModal';
+import { SettingsModal } from './components/settings/SettingsModal';
+import { CommandPalette, type PaletteCommand } from './components/CommandPalette';
+import { WorkspaceRail } from './components/layout/WorkspaceRail';
+import { SessionSidebar } from './components/layout/SessionSidebar';
+import { StatusBar } from './components/layout/StatusBar';
 import { ToastContainer } from './components/Toast';
-import {
-  Play,
-  Square,
-  RefreshCw,
-  Plus,
-  LayoutGrid,
-  Settings,
-  Key,
-  FolderPlus,
-} from 'lucide-react';
-import { tauriApi } from './lib/tauri';
-import { Group, Panel, Separator } from 'react-resizable-panels';
+import { OnboardingWizard } from './components/onboarding/OnboardingWizard';
 
 function App() {
   const {
@@ -27,302 +29,249 @@ function App() {
     sessionStates,
     accounts,
     activeWorkspaceId,
-    setActiveWorkspace,
-    addSession,
     daemonConnected,
+    setAccountSwitchTarget,
   } = useStore();
+
   const [isNewSessionOpen, setIsNewSessionOpen] = useState(false);
   const [isNewWorkspaceOpen, setIsNewWorkspaceOpen] = useState(false);
   const [isAccountsOpen, setIsAccountsOpen] = useState(false);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isPaletteOpen, setIsPaletteOpen] = useState(false);
+  const [isSnapshotsOpen, setIsSnapshotsOpen] = useState(false);
+  const [isWorkspaceEnvOpen, setIsWorkspaceEnvOpen] = useState(false);
+  const [isMonitorOpen, setIsMonitorOpen] = useState(false);
+  const [isUsageOpen, setIsUsageOpen] = useState(false);
+  const [isOnboardingDismissed, setIsOnboardingDismissed] = useState(false);
 
   useEffect(() => {
     initialize();
   }, [initialize]);
 
-  // Split-pane layout, keyed by workspace. The shape is the array
-  // of panel sizes (in the same order as `workspaceSessions`).
-  const [layoutByWorkspace, setLayoutByWorkspace] = useState<
-    Record<string, number[]>
-  >({});
-  // The last-saved layout, used to avoid re-saving identical state.
+  // Global shortcuts. Ctrl+P palette (FR-SEARCH-02); Ctrl+Shift+M monitor;
+  // Ctrl+Shift+U usage.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const key = e.key.toLowerCase();
+      if (!e.shiftKey && key === 'p') {
+        e.preventDefault();
+        setIsPaletteOpen((v) => !v);
+      } else if (e.shiftKey && key === 'm') {
+        e.preventDefault();
+        setIsMonitorOpen((v) => !v);
+      } else if (e.shiftKey && key === 'u') {
+        e.preventDefault();
+        setIsUsageOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  // --- Split-pane layout persistence, keyed by workspace -----------------
+  const [layoutByWorkspace, setLayoutByWorkspace] = useState<Record<string, number[]>>({});
   const lastSavedLayoutRef = useRef<Record<string, number[]>>({});
-  // Set of workspaces whose saved layout we've already fetched.
   const layoutFetchedRef = useRef<Set<string>>(new Set());
 
-  // Fetch the saved layout when a workspace becomes active and we
-  // haven't fetched it yet.
   useEffect(() => {
-    if (!activeWorkspaceId) return;
+    if (!activeWorkspaceId || !daemonConnected) return;
     if (layoutFetchedRef.current.has(activeWorkspaceId)) return;
-    if (!daemonConnected) return;
     layoutFetchedRef.current.add(activeWorkspaceId);
-    (async () => {
-      try {
-        const saved = (await tauriApi.getLayout(activeWorkspaceId)) as
-          | { sizes?: number[]; activeSessionId?: string }
-          | null;
-        if (saved && Array.isArray(saved.sizes) && saved.sizes.length > 0) {
+    tauriApi
+      .getLayout(activeWorkspaceId)
+      .then((saved) => {
+        const layout = saved as { sizes?: number[] } | null;
+        if (layout?.sizes && layout.sizes.length > 0) {
           setLayoutByWorkspace((prev) => ({
             ...prev,
-            [activeWorkspaceId]: saved.sizes!,
+            [activeWorkspaceId]: layout.sizes!,
           }));
         }
-      } catch (err) {
-        console.warn('Failed to load layout for workspace', err);
-      }
-    })();
+      })
+      .catch(() => {});
   }, [activeWorkspaceId, daemonConnected]);
 
   const activeWorkspace = workspaces.find((w) => w.id === activeWorkspaceId);
-  const workspaceSessions = sessions.filter(
-    (s) => s.workspace_id === activeWorkspaceId,
+  const showOnboarding =
+    daemonConnected &&
+    workspaces.length === 0 &&
+    accounts.length === 0 &&
+    !isOnboardingDismissed;
+  // Same ordering as the sidebar so panes and rows line up.
+  const workspaceSessions = sessions
+    .filter((s) => s.workspace_id === activeWorkspaceId)
+    .sort(
+      (a, b) =>
+        Number(b.pinned) - Number(a.pinned) || a.created_at.localeCompare(b.created_at),
+    );
+
+  const paletteCommands = useMemo<PaletteCommand[]>(
+    () => [
+      { id: 'new-session', title: 'New session', run: () => setIsNewSessionOpen(true) },
+      { id: 'new-workspace', title: 'New workspace', run: () => setIsNewWorkspaceOpen(true) },
+      { id: 'accounts', title: 'Manage accounts', run: () => setIsAccountsOpen(true) },
+      { id: 'settings', title: 'Open settings', run: () => setIsSettingsOpen(true) },
+      { id: 'monitor', title: 'Process monitor', run: () => setIsMonitorOpen(true) },
+      { id: 'usage', title: 'Token usage', run: () => setIsUsageOpen(true) },
+      { id: 'refresh', title: 'Refresh state from daemon', run: () => void refresh() },
+    ],
+    [refresh],
   );
 
+  const savedSizes = (activeWorkspaceId && layoutByWorkspace[activeWorkspaceId]) || undefined;
+  const defaultLayout: Record<string, number> = {};
+  if (savedSizes) {
+    workspaceSessions.forEach((s, idx) => {
+      defaultLayout[s.id] = savedSizes[idx] ?? 100 / workspaceSessions.length;
+    });
+  }
+
+  const onLayoutChange = (layout: Record<string, number>) => {
+    if (!activeWorkspaceId) return;
+    const sizes = workspaceSessions.map((s) => layout[s.id] ?? 100 / workspaceSessions.length);
+    setLayoutByWorkspace((prev) => ({ ...prev, [activeWorkspaceId]: sizes }));
+    const last = lastSavedLayoutRef.current[activeWorkspaceId];
+    const changed =
+      !last || last.length !== sizes.length || last.some((v, i) => Math.abs(v - sizes[i]) > 0.01);
+    if (changed) {
+      lastSavedLayoutRef.current[activeWorkspaceId] = sizes;
+      tauriApi.saveLayout(activeWorkspaceId, { sizes }).catch(() => {});
+    }
+  };
+
   return (
-    <div className="flex h-screen bg-[#0f0f0f] text-gray-200 font-sans overflow-hidden">
-      {/* Sidebar - Workspaces & Settings */}
-      <div className="w-16 bg-[#141414] border-r border-gray-800 flex flex-col items-center py-4 space-y-2">
-        <div
-          className={`w-10 h-10 rounded-xl flex items-center justify-center font-bold text-white mb-4 shadow-lg ${
-            daemonConnected
-              ? 'bg-indigo-600 shadow-indigo-500/20'
-              : 'bg-red-600 shadow-red-500/20'
-          }`}
-          title={daemonConnected ? 'Daemon connected' : 'Daemon disconnected'}
-        >
-          F
-        </div>
+    <div className="flex flex-col h-screen bg-bg text-fg overflow-hidden">
+      <div className="flex flex-1 min-h-0">
+        <WorkspaceRail
+          onNewWorkspace={() => setIsNewWorkspaceOpen(true)}
+          onOpenAccounts={() => setIsAccountsOpen(true)}
+          onOpenSettings={() => setIsSettingsOpen(true)}
+        />
 
-        {workspaces.map((ws) => (
-          <button
-            key={ws.id}
-            onClick={() => setActiveWorkspace(ws.id)}
-            className={`w-10 h-10 rounded-xl flex items-center justify-center transition-all ${
-              activeWorkspaceId === ws.id
-                ? 'bg-gray-800 text-indigo-400 ring-2 ring-indigo-500/50'
-                : 'hover:bg-gray-800 text-gray-400'
-            }`}
-            title={ws.name}
-          >
-            {ws.icon || '📁'}
-          </button>
-        ))}
+        {activeWorkspace && (
+          <SessionSidebar
+            workspace={activeWorkspace}
+            onNewSession={() => setIsNewSessionOpen(true)}
+            onOpenSnapshots={() => setIsSnapshotsOpen(true)}
+            onOpenEnv={() => setIsWorkspaceEnvOpen(true)}
+          />
+        )}
 
-        <button
-          onClick={() => setIsNewWorkspaceOpen(true)}
-          className="w-10 h-10 rounded-xl flex items-center justify-center hover:bg-gray-800 text-gray-400 transition-all"
-          title="New workspace"
-        >
-          <FolderPlus size={20} />
-        </button>
-
-        <div className="flex-1" />
-
-        <button
-          onClick={() => setIsAccountsOpen(true)}
-          className="w-10 h-10 rounded-xl flex items-center justify-center hover:bg-gray-800 text-gray-400 transition-all"
-          title={`Accounts (${accounts.length})`}
-        >
-          <Key size={20} />
-        </button>
-        <button
-          className="w-10 h-10 rounded-xl flex items-center justify-center hover:bg-gray-800 text-gray-400 transition-all"
-          title="Settings"
-        >
-          <Settings size={20} />
-        </button>
-      </div>
-
-      {/* Workspace Sidebar - Sessions */}
-      {activeWorkspace && (
-        <div className="w-64 bg-[#1a1a1a] border-r border-gray-800 flex flex-col">
-          <div className="h-14 flex items-center justify-between px-4 border-b border-gray-800">
-            <h2 className="font-semibold truncate">{activeWorkspace.name}</h2>
+        <div className="flex-1 flex flex-col min-w-0 bg-bg">
+          <div className="h-9 shrink-0 flex items-center gap-2 px-3 border-b border-edge-soft bg-[#101114]">
             <button
-              onClick={() => setIsNewSessionOpen(true)}
-              className="p-1.5 bg-indigo-500/10 text-indigo-400 hover:bg-indigo-500/20 rounded transition-colors"
-              title="New session"
+              className="p-1 text-dim rounded-md cursor-default"
+              title="Back"
+              disabled
             >
-              <Plus size={16} />
+              <ChevronLeft size={14} />
+            </button>
+            <button
+              className="p-1 text-dim rounded-md cursor-default"
+              title="Forward"
+              disabled
+            >
+              <ChevronRight size={14} />
+            </button>
+            <div className="h-4 w-px bg-edge-soft mx-1" />
+            <div className="min-w-0 flex items-center gap-2 text-[12px]">
+              <span className="text-fg font-medium truncate">
+                {activeWorkspace?.name ?? 'FORGE'}
+              </span>
+              {activeWorkspace && (
+                <span className="text-dim truncate max-w-[48vw]" title={activeWorkspace.root_directory}>
+                  {activeWorkspace.root_directory}
+                </span>
+              )}
+            </div>
+            <span className="flex-1" />
+            <button
+              onClick={() => setIsPaletteOpen(true)}
+              className="h-6 min-w-0 max-w-[220px] flex items-center gap-2 rounded-md border border-edge bg-[#17191d] px-2.5 text-[11.5px] text-dim hover:text-fg hover:border-dim"
+              title="Command palette"
+            >
+              <Search size={13} className="shrink-0" />
+              <span className="truncate">Command</span>
             </button>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-2 space-y-1">
-            <div className="text-xs uppercase text-gray-500 font-semibold px-2 py-2 flex items-center space-x-2">
-              <LayoutGrid size={12} />
-              <span>Sessions ({workspaceSessions.length})</span>
+          {!daemonConnected && (
+            <div className="shrink-0 bg-err/10 border-b border-err/25 text-err text-[12px] px-4 py-1.5">
+              Daemon unreachable — sessions cannot be controlled. Check that forge-daemon is
+              running (`forge doctor`).
             </div>
-            {workspaceSessions.length === 0 && (
-              <div className="text-xs text-gray-500 px-3 py-2">
-                No sessions yet. Click + to create one.
-              </div>
-            )}
-            {workspaceSessions.map((session) => {
-              const state = sessionStates[session.id];
-              const isRunning = state?.status === 'Running';
-              const statusColor =
-                isRunning
-                  ? 'bg-green-500 shadow-[0_0_8px_rgba(34,197,94,0.4)]'
-                  : state?.status === 'RateLimited'
-                    ? 'bg-yellow-500 shadow-[0_0_8px_rgba(234,179,8,0.4)]'
-                    : state?.status === 'Error'
-                      ? 'bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.4)]'
-                      : 'bg-gray-500';
+          )}
 
-              return (
-                <div
-                  key={session.id}
-                  className="flex items-center justify-between px-3 py-2 rounded-md hover:bg-gray-800 transition-colors group cursor-pointer"
-                >
-                  <div className="flex items-center space-x-3 overflow-hidden">
-                    <span
-                      className={`min-w-[8px] min-h-[8px] rounded-full ${statusColor}`}
+          {workspaceSessions.length > 0 ? (
+            <Group
+              orientation="horizontal"
+              className="flex-1 min-h-0"
+              defaultLayout={defaultLayout}
+              onLayoutChange={onLayoutChange}
+            >
+              {workspaceSessions.map((session, idx) => (
+                <React.Fragment key={session.id}>
+                  <Panel id={session.id} minSize={12}>
+                    <TerminalPane
+                      session={session}
+                      state={sessionStates[session.id]}
+                      accountLabel={
+                        accounts.find((a) => a.id === session.account_id)?.label
+                      }
+                      onSwitchAccount={() => setAccountSwitchTarget(session.id)}
                     />
-                    <span className="truncate text-sm">{session.name}</span>
-                  </div>
-                  <div className="opacity-0 group-hover:opacity-100 flex space-x-1 transition-opacity">
-                    {!isRunning ? (
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          tauriApi.startSession(session.id);
-                        }}
-                        className="text-green-400 hover:text-green-300"
-                        title="Start"
-                      >
-                        <Play size={14} />
-                      </button>
-                    ) : (
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          tauriApi.stopSession(session.id);
-                        }}
-                        className="text-red-400 hover:text-red-300"
-                        title="Stop"
-                      >
-                        <Square size={14} />
-                      </button>
-                    )}
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        tauriApi.restartSession(session.id);
-                      }}
-                      className="text-gray-400 hover:text-gray-200"
-                      title="Restart"
-                    >
-                      <RefreshCw size={14} />
+                  </Panel>
+                  {idx < workspaceSessions.length - 1 && (
+                    <Separator className="w-[3px] bg-edge-soft hover:bg-accent data-[separator=active]:bg-accent" />
+                  )}
+                </React.Fragment>
+              ))}
+            </Group>
+          ) : (
+            <div className="flex-1 flex items-center justify-center">
+              <div className="text-center max-w-xs">
+                {activeWorkspace ? (
+                  <>
+                    <TerminalSquare size={28} className="mx-auto text-dim mb-3" />
+                    <div className="text-[13px] text-mid mb-1.5">No sessions yet</div>
+                    <p className="text-[12px] text-dim mb-4 leading-relaxed">
+                      Launch Claude Code, Codex, or a custom agent inside{' '}
+                      <span className="text-mid">{activeWorkspace.name}</span>.
+                    </p>
+                    <button onClick={() => setIsNewSessionOpen(true)} className="btn btn-primary">
+                      New session
                     </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+                  </>
+                ) : (
+                  <>
+                    <FolderPlus size={28} className="mx-auto text-dim mb-3" />
+                    <div className="text-[13px] text-mid mb-1.5">Welcome to FORGE</div>
+                    <p className="text-[12px] text-dim mb-4 leading-relaxed">
+                      A workspace is one project — its own directory, sessions, and accounts.
+                      Create one to get started.
+                    </p>
+                    <button
+                      onClick={() => setIsNewWorkspaceOpen(true)}
+                      className="btn btn-primary"
+                    >
+                      Create workspace
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
         </div>
-      )}
-
-      {/* Main pane area */}
-      <div className="flex-1 flex flex-col bg-[#0f0f0f]">
-        {daemonConnected ? null : (
-          <div className="bg-red-500/10 border-b border-red-500/30 text-red-200 text-sm px-4 py-2">
-            Daemon is not connected. The sidecar may have failed to start, or
-            the named pipe is unreachable. Check the app log for details.
-          </div>
-        )}
-
-        {workspaceSessions.length > 0 ? (
-          (() => {
-            // Convert the saved-by-index array into a Layout map
-            // keyed by panel id, which is what
-            // `react-resizable-panels` consumes.
-            const savedSizes =
-              (activeWorkspaceId &&
-                layoutByWorkspace[activeWorkspaceId]) ||
-              undefined;
-            const defaultLayout: { [id: string]: number } = {};
-            if (savedSizes) {
-              workspaceSessions.forEach((s, idx) => {
-                if (idx < savedSizes.length) {
-                  defaultLayout[s.id] = savedSizes[idx];
-                } else {
-                  defaultLayout[s.id] = 100 / workspaceSessions.length;
-                }
-              });
-            }
-            const onLayoutChange = (
-              layout: { [id: string]: number },
-            ) => {
-              if (!activeWorkspaceId) return;
-              const sizes = workspaceSessions.map(
-                (s) => layout[s.id] ?? 100 / workspaceSessions.length,
-              );
-              setLayoutByWorkspace((prev) => ({
-                ...prev,
-                [activeWorkspaceId]: sizes,
-              }));
-              // Compare against the last saved and only write if
-              // it actually changed.
-              const last =
-                lastSavedLayoutRef.current[activeWorkspaceId];
-              if (
-                !last ||
-                last.length !== sizes.length ||
-                last.some((v, i) => Math.abs(v - sizes[i]) > 0.01)
-              ) {
-                lastSavedLayoutRef.current = {
-                  ...lastSavedLayoutRef.current,
-                  [activeWorkspaceId]: sizes,
-                };
-                tauriApi
-                  .saveLayout(activeWorkspaceId, { sizes })
-                  .catch((err) =>
-                    console.warn('Failed to save layout', err),
-                  );
-              }
-            };
-            return (
-              <Group
-                orientation="horizontal"
-                className="flex-1"
-                defaultLayout={defaultLayout}
-                onLayoutChange={onLayoutChange}
-              >
-                {workspaceSessions.map((session, idx) => (
-                  <React.Fragment key={session.id}>
-                    <Panel id={session.id} minSize={10}>
-                      <TerminalPane
-                        ptyId={sessionStates[session.id]?.pty_id}
-                        sessionId={session.id}
-                      />
-                    </Panel>
-                    {idx < workspaceSessions.length - 1 && (
-                      <Separator className="w-1 bg-gray-800 hover:bg-indigo-500 transition-colors" />
-                    )}
-                  </React.Fragment>
-                ))}
-              </Group>
-            );
-          })()
-        ) : (
-          <div className="flex-1 flex items-center justify-center text-gray-500">
-            {activeWorkspace
-              ? 'No sessions in this workspace. Click + to add one.'
-              : 'No workspace selected. Create one with the folder icon on the left.'}
-          </div>
-        )}
       </div>
 
-      {/* Modals */}
+      <StatusBar />
+
       {activeWorkspace && (
         <NewSessionModal
           isOpen={isNewSessionOpen}
           onClose={() => setIsNewSessionOpen(false)}
-          onCreated={(id) => {
-            const created = sessions.find((s) => s.id === id);
-            if (created) addSession(created);
-            refresh();
-          }}
+          onCreated={() => void refresh()}
           workspace={activeWorkspace}
           accounts={accounts}
         />
@@ -330,15 +279,25 @@ function App() {
       <NewWorkspaceModal
         isOpen={isNewWorkspaceOpen}
         onClose={() => setIsNewWorkspaceOpen(false)}
-        onCreated={() => {
-          refresh();
-        }}
+        onCreated={() => void refresh()}
       />
-      <AccountListModal
-        isOpen={isAccountsOpen}
-        onClose={() => setIsAccountsOpen(false)}
-      />
-
+      <AccountListModal isOpen={isAccountsOpen} onClose={() => setIsAccountsOpen(false)} />
+      {isSettingsOpen && <SettingsModal onClose={() => setIsSettingsOpen(false)} />}
+      {activeWorkspace && isSnapshotsOpen && (
+        <SnapshotsModal workspace={activeWorkspace} onClose={() => setIsSnapshotsOpen(false)} />
+      )}
+      {activeWorkspace && isWorkspaceEnvOpen && (
+        <WorkspaceEnvModal workspace={activeWorkspace} onClose={() => setIsWorkspaceEnvOpen(false)} />
+      )}
+      {isMonitorOpen && <ProcessMonitorPanel onClose={() => setIsMonitorOpen(false)} />}
+      {isUsageOpen && <UsagePanel onClose={() => setIsUsageOpen(false)} />}
+      <SwitchAccountModal />
+      {isPaletteOpen && (
+        <CommandPalette onClose={() => setIsPaletteOpen(false)} commands={paletteCommands} />
+      )}
+      {showOnboarding && (
+        <OnboardingWizard onClose={() => setIsOnboardingDismissed(true)} />
+      )}
       <ToastContainer />
     </div>
   );

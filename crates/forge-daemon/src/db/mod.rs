@@ -58,6 +58,9 @@ impl Database {
             .create_if_missing(true)
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
             .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+            // The schema declares ON DELETE CASCADE relations, which
+            // SQLite only honors when the foreign_keys pragma is on.
+            .foreign_keys(true)
             .busy_timeout(std::time::Duration::from_secs(5));
         let pool = sqlx::SqlitePool::connect_with(opts)
             .await
@@ -87,9 +90,7 @@ impl Database {
             .default_provider
             .as_ref()
             .map(|p| serde_json::to_string(p).unwrap_or_default());
-        let default_account_id = config
-            .default_account_id
-            .map(|id| id.to_string());
+        let default_account_id = config.default_account_id.map(|id| id.to_string());
         sqlx::query(
             r#"
             INSERT INTO workspaces (
@@ -115,7 +116,12 @@ impl Database {
         .bind(Option::<String>::None)
         .bind(config.created_at.timestamp_millis())
         .bind(config.updated_at.timestamp_millis())
-        .bind(config.last_opened_at.map(|t| t.timestamp_millis()).unwrap_or(0))
+        .bind(
+            config
+                .last_opened_at
+                .map(|t| t.timestamp_millis())
+                .unwrap_or(0),
+        )
         .bind(if config.archived { 1 } else { 0 })
         .execute(&self.pool)
         .await?;
@@ -127,7 +133,7 @@ impl Database {
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?;
-        Ok(row.map(workspace_from_row).transpose()?)
+        row.map(workspace_from_row).transpose()
     }
 
     pub async fn list_workspaces(&self) -> Result<Vec<WorkspaceConfig>> {
@@ -165,7 +171,12 @@ impl Database {
         .bind(default_account_id)
         .bind(prev_json)
         .bind(config.updated_at.timestamp_millis())
-        .bind(config.last_opened_at.map(|t| t.timestamp_millis()).unwrap_or(0))
+        .bind(
+            config
+                .last_opened_at
+                .map(|t| t.timestamp_millis())
+                .unwrap_or(0),
+        )
         .bind(if config.archived { 1 } else { 0 })
         .bind(config.id.to_string())
         .execute(&self.pool)
@@ -267,7 +278,12 @@ impl Database {
         .bind(config.git_worktree.as_deref())
         .bind(if config.pinned { 1 } else { 0 })
         .bind(config.created_at.timestamp_millis())
-        .bind(config.last_active_at.map(|t| t.timestamp_millis()).unwrap_or(0))
+        .bind(
+            config
+                .last_active_at
+                .map(|t| t.timestamp_millis())
+                .unwrap_or(0),
+        )
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -293,7 +309,12 @@ impl Database {
         .bind(Option::<String>::None)
         .bind(config.git_worktree.as_deref())
         .bind(if config.pinned { 1 } else { 0 })
-        .bind(config.last_active_at.map(|t| t.timestamp_millis()).unwrap_or(0))
+        .bind(
+            config
+                .last_active_at
+                .map(|t| t.timestamp_millis())
+                .unwrap_or(0),
+        )
         .bind(config.id.to_string())
         .execute(&self.pool)
         .await?;
@@ -313,17 +334,21 @@ impl Database {
     }
 
     pub async fn list_sessions(&self, workspace_id: Uuid) -> Result<Vec<SessionConfig>> {
-        let rows = sqlx::query("SELECT * FROM sessions WHERE workspace_id = ? ORDER BY pinned DESC, created_at ASC")
-            .bind(workspace_id.to_string())
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(
+            "SELECT * FROM sessions WHERE workspace_id = ? ORDER BY pinned DESC, created_at ASC",
+        )
+        .bind(workspace_id.to_string())
+        .fetch_all(&self.pool)
+        .await?;
         rows.into_iter().map(session_from_row).collect()
     }
 
     pub async fn list_all_sessions(&self) -> Result<Vec<SessionConfig>> {
-        let rows = sqlx::query("SELECT * FROM sessions ORDER BY workspace_id, pinned DESC, created_at ASC")
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(
+            "SELECT * FROM sessions ORDER BY workspace_id, pinned DESC, created_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         rows.into_iter().map(session_from_row).collect()
     }
 
@@ -440,7 +465,11 @@ impl Database {
         rows.into_iter().map(account_from_row).collect()
     }
 
-    pub async fn update_account_last_used(&self, id: Uuid, at: chrono::DateTime<Utc>) -> Result<()> {
+    pub async fn update_account_last_used(
+        &self,
+        id: Uuid,
+        at: chrono::DateTime<Utc>,
+    ) -> Result<()> {
         sqlx::query("UPDATE accounts SET last_used_at = ? WHERE id = ?")
             .bind(at.timestamp_millis())
             .bind(id.to_string())
@@ -469,8 +498,8 @@ impl Database {
             None => return Ok(None),
         };
         let value_str: String = row.get("value_json");
-        let value: serde_json::Value = serde_json::from_str(&value_str)
-            .context("Invalid value_json in app_settings")?;
+        let value: serde_json::Value =
+            serde_json::from_str(&value_str).context("Invalid value_json in app_settings")?;
         let updated_millis: i64 = row.get("updated_at");
         Ok(Some(AppSetting {
             key: row.get("key"),
@@ -508,8 +537,8 @@ impl Database {
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let value_str: String = row.get("value_json");
-            let value: serde_json::Value = serde_json::from_str(&value_str)
-                .context("Invalid value_json in app_settings")?;
+            let value: serde_json::Value =
+                serde_json::from_str(&value_str).context("Invalid value_json in app_settings")?;
             let updated_millis: i64 = row.get("updated_at");
             out.push(AppSetting {
                 key: row.get("key"),
@@ -645,9 +674,7 @@ fn workspace_from_row(row: sqlx::sqlite::SqliteRow) -> Result<WorkspaceConfig> {
             .timestamp_millis_opt(updated_millis)
             .single()
             .unwrap_or_else(Utc::now),
-        last_opened_at: Utc
-            .timestamp_millis_opt(last_opened_millis)
-            .single(),
+        last_opened_at: Utc.timestamp_millis_opt(last_opened_millis).single(),
         archived: row.get::<i32, _>("archived") != 0,
     })
 }
@@ -655,8 +682,7 @@ fn session_from_row(row: sqlx::sqlite::SqliteRow) -> Result<SessionConfig> {
     let id: String = row.get("id");
     let id = Uuid::parse_str(&id).context("Invalid session id in DB")?;
     let workspace_id: String = row.get("workspace_id");
-    let workspace_id =
-        Uuid::parse_str(&workspace_id).context("Invalid workspace_id in DB")?;
+    let workspace_id = Uuid::parse_str(&workspace_id).context("Invalid workspace_id in DB")?;
     let account_id: Option<String> = row.get("account_id");
     let account_id = account_id.and_then(|s| Uuid::parse_str(&s).ok());
     let args_str: String = row.get("args_json");
@@ -687,11 +713,9 @@ fn session_from_row(row: sqlx::sqlite::SqliteRow) -> Result<SessionConfig> {
 
 fn session_state_from_row(row: sqlx::sqlite::SqliteRow) -> Result<SessionState> {
     let session_id: String = row.get("session_id");
-    let session_id =
-        Uuid::parse_str(&session_id).context("Invalid session_id in DB")?;
+    let session_id = Uuid::parse_str(&session_id).context("Invalid session_id in DB")?;
     let status_str: String = row.get("status");
-    let status: SessionStatus = serde_json::from_str(&status_str)
-        .unwrap_or(SessionStatus::Stopped);
+    let status: SessionStatus = serde_json::from_str(&status_str).unwrap_or(SessionStatus::Stopped);
     let token_usage_str: Option<String> = row.get("token_usage_json");
     let token_usage = token_usage_str.and_then(|s| serde_json::from_str(&s).ok());
     Ok(SessionState {
@@ -724,8 +748,7 @@ fn account_from_row(row: sqlx::sqlite::SqliteRow) -> Result<Account> {
             .timestamp_millis_opt(added_at_millis)
             .single()
             .unwrap_or_else(Utc::now),
-        last_used_at: last_used_at_millis
-            .and_then(|t| Utc.timestamp_millis_opt(t).single()),
+        last_used_at: last_used_at_millis.and_then(|t| Utc.timestamp_millis_opt(t).single()),
     })
 }
 

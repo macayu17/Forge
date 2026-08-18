@@ -85,6 +85,32 @@ export interface CreateSessionPayload {
   pinned?: boolean;
 }
 
+export type SnapshotType = 'GitStash' | 'Tarball' | 'Full';
+
+export interface WorkspaceSnapshot {
+  id: Uuid;
+  workspace_id: Uuid;
+  name: string;
+  notes: string;
+  snapshot_type: SnapshotType;
+  snapshot_path?: string | null;
+  created_at: string;
+}
+
+export interface CreateSnapshotPayload {
+  workspace_id: Uuid;
+  name: string;
+  notes: string;
+  snapshot_type: SnapshotType;
+}
+
+export interface DetectedCli {
+  name: string;
+  binary: string;
+  found: boolean;
+  path?: string | null;
+}
+
 export interface AddAccountPayload {
   label: string;
   provider: ProviderType;

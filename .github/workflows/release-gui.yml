@@ -1,0 +1,97 @@
+name: release-gui
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build-gui (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: linux-deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: install-rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: rust-cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: install-node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: apps/FORGE-app/package-lock.json
+
+      - name: install-frontend
+        working-directory: apps/FORGE-app
+        run: npm ci
+
+      - name: build-daemon
+        run: cargo build --release -p forge-daemon
+
+      - name: build-tauri
+        working-directory: apps/FORGE-app
+        run: npm exec tauri build
+
+      - name: stage-artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p gui-artifacts
+          while IFS= read -r file; do
+            base="$(basename "$file")"
+            if [[ "$base" == "latest.json" ]]; then
+              cp "$file" "gui-artifacts/latest-${RUNNER_OS}.json"
+            else
+              cp "$file" "gui-artifacts/$base"
+            fi
+          done < <(find apps/FORGE-app/src-tauri/target/release/bundle -type f \
+            \( -name '*.msi' -o -name '*.exe' -o -name '*.dmg' -o -name '*.app.tar.gz' -o -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name 'latest.json' -o -name '*.sig' \))
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            cp target/release/forge-daemon.exe "gui-artifacts/forge-daemon-${RUNNER_OS}.exe"
+          else
+            cp target/release/forge-daemon "gui-artifacts/forge-daemon-${RUNNER_OS}"
+          fi
+
+      - name: upload-artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: forge-gui-${{ runner.os }}
+          path: gui-artifacts/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: upload-release-assets
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --notes "FORGE $TAG"
+          gh release upload "$TAG" gui-artifacts/* --clobber

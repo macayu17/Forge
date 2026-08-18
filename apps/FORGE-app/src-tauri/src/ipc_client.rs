@@ -1,16 +1,73 @@
 use anyhow::{Context, Result};
+use forge_shared::ipc::transport::resolve_pipe_name;
 use forge_shared::ipc::{IpcEvent, IpcMessage, IpcMessageBody, IpcRequest, IpcResponse};
 use serde_json;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::windows::named_pipe::ClientOptions;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, Mutex};
 use uuid::Uuid;
 
-fn pipe_name() -> String {
-    std::env::var("FORGE_PIPE_NAME").unwrap_or_else(|_| r"\\.\pipe\forge-ipc-v1".to_string())
+enum IpcClientStream {
+    #[cfg(windows)]
+    NamedPipe(tokio::net::windows::named_pipe::NamedPipeClient),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixStream),
+}
+
+impl AsyncRead for IpcClientStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            #[cfg(windows)]
+            IpcClientStream::NamedPipe(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            #[cfg(unix)]
+            IpcClientStream::Unix(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for IpcClientStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            #[cfg(windows)]
+            IpcClientStream::NamedPipe(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            #[cfg(unix)]
+            IpcClientStream::Unix(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            #[cfg(windows)]
+            IpcClientStream::NamedPipe(s) => std::pin::Pin::new(s).poll_flush(cx),
+            #[cfg(unix)]
+            IpcClientStream::Unix(s) => std::pin::Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            #[cfg(windows)]
+            IpcClientStream::NamedPipe(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            #[cfg(unix)]
+            IpcClientStream::Unix(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+        }
+    }
 }
 
 pub struct IpcClient {
@@ -19,16 +76,18 @@ pub struct IpcClient {
 
 impl IpcClient {
     pub async fn connect(app_handle: AppHandle) -> Result<Self> {
-        let stream = ClientOptions::new()
-            .open(pipe_name().as_str())
+        let addr = resolve_pipe_name();
+        let stream = open_once(&addr)
+            .await
             .context("Failed to connect to FORGE daemon. Make sure it is running.")?;
 
         let (reader, mut writer) = tokio::io::split(stream);
         let mut buf_reader = BufReader::new(reader);
 
-        let (request_tx, mut request_rx) = mpsc::channel::<(IpcRequest, oneshot::Sender<IpcResponse>)>(100);
-        
-        let pending_requests: Arc<Mutex<HashMap<Uuid, oneshot::Sender<IpcResponse>>>> = 
+        let (request_tx, mut request_rx) =
+            mpsc::channel::<(IpcRequest, oneshot::Sender<IpcResponse>)>(100);
+
+        let pending_requests: Arc<Mutex<HashMap<Uuid, oneshot::Sender<IpcResponse>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
         // Writer task
@@ -101,11 +160,28 @@ impl IpcClient {
 
     pub async fn send_request(&self, req: IpcRequest) -> Result<IpcResponse> {
         let (tx, rx) = oneshot::channel();
-        self.request_tx.send((req, tx)).await.context("Failed to send request to IPC task")?;
-        
+        self.request_tx
+            .send((req, tx))
+            .await
+            .context("Failed to send request to IPC task")?;
+
         match rx.await {
             Ok(resp) => Ok(resp),
             Err(_) => anyhow::bail!("Daemon connection lost while waiting for response"),
         }
     }
+}
+
+#[cfg(windows)]
+async fn open_once(addr: &str) -> std::io::Result<IpcClientStream> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    let s = ClientOptions::new().open(addr)?;
+    Ok(IpcClientStream::NamedPipe(s))
+}
+
+#[cfg(unix)]
+async fn open_once(addr: &str) -> std::io::Result<IpcClientStream> {
+    use tokio::net::UnixStream;
+    let s = UnixStream::connect(addr).await?;
+    Ok(IpcClientStream::Unix(s))
 }

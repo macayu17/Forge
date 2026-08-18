@@ -1,22 +1,24 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{broadcast, RwLock};
+use std::sync::Mutex;
+use tokio::sync::{RwLock, broadcast};
 use uuid::Uuid;
 
 use forge_shared::ipc::IpcEvent;
 use forge_shared::types::{
     provider::ProviderType,
-    session::{CreateSessionPayload, SessionConfig, SessionState, SessionStatus},
+    session::{CreateSessionPayload, ResourceSnapshot, SessionConfig, SessionState, SessionStatus},
 };
 
 use crate::account::AccountManager;
 use crate::db::Database;
-use crate::session::output_processor::{OutputEvent, OutputProcessor};
+use crate::git::run_git;
 use crate::provider::{self, AgentProvider};
 use crate::pty::{PtyManager, PtySize};
+use crate::session::output_processor::{OutputEvent, OutputProcessor};
 
 /// Tracks a live session's runtime state (in-memory).
 struct LiveSession {
@@ -40,6 +42,14 @@ pub struct SessionManager {
     /// Directory where scrollback snapshots are persisted across
     /// session stop/restart. Created lazily on first use.
     scrollback_dir: PathBuf,
+    /// Directory holding per-session git worktrees (FR-GIT-02).
+    /// Created lazily when the first worktree session is created.
+    worktrees_dir: PathBuf,
+    /// Recent resource snapshots (CPU/memory) for each session,
+    /// newest-first. The mutex is short-held: we only push to the
+    /// front, pop from the back past the retention cap, and clone
+    /// the whole deque on read. No async lock is needed.
+    resource_snapshots: Mutex<HashMap<Uuid, VecDeque<ResourceSnapshot>>>,
 }
 
 impl SessionManager {
@@ -52,6 +62,7 @@ impl SessionManager {
     ) -> Self {
         let providers = provider::create_provider_registry();
         let scrollback_dir = data_dir.join("scrollback");
+        let worktrees_dir = data_dir.join("worktrees");
         SessionManager {
             db,
             pty_manager,
@@ -60,6 +71,8 @@ impl SessionManager {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             event_tx,
             scrollback_dir,
+            worktrees_dir,
+            resource_snapshots: Mutex::new(HashMap::new()),
         }
     }
 
@@ -75,10 +88,8 @@ impl SessionManager {
         let all_states = self.db.list_session_states().await?;
 
         let mut sessions = self.sessions.write().await;
-        let state_map: HashMap<Uuid, SessionState> = all_states
-            .into_iter()
-            .map(|s| (s.session_id, s))
-            .collect();
+        let state_map: HashMap<Uuid, SessionState> =
+            all_states.into_iter().map(|s| (s.session_id, s)).collect();
 
         for config in all_sessions {
             let state = state_map.get(&config.id).cloned().unwrap_or(SessionState {
@@ -137,13 +148,35 @@ impl SessionManager {
             .command
             .unwrap_or_else(|| provider.default_command().to_string());
         let args = payload.args.unwrap_or_default();
-        let working_directory = payload
-            .working_directory
-            .unwrap_or_else(|| workspace.root_directory.clone());
+
+        let session_id = Uuid::new_v4();
+
+        // FR-GIT-02: an opt-in git worktree per session. When the
+        // payload names a branch, create a worktree under the daemon
+        // data dir and use it as the session working directory so
+        // parallel sessions cannot step on each other's files.
+        let worktree_dir = if let Some(branch) = payload
+            .git_worktree
+            .as_deref()
+            .filter(|b| !b.trim().is_empty())
+        {
+            Some(
+                self.create_worktree(&workspace.root_directory, branch, session_id)
+                    .await?,
+            )
+        } else {
+            None
+        };
+
+        let working_directory = worktree_dir.clone().unwrap_or_else(|| {
+            payload
+                .working_directory
+                .unwrap_or_else(|| workspace.root_directory.clone())
+        });
 
         let now = Utc::now();
         let config = SessionConfig {
-            id: Uuid::new_v4(),
+            id: session_id,
             workspace_id: payload.workspace_id,
             name: payload.name,
             provider: provider_type,
@@ -200,14 +233,23 @@ impl SessionManager {
 
         // Resolve credential
         let credential = if let Some(account_id) = config.account_id {
-            self.account_manager.get_credential_injection(account_id).await?
+            self.account_manager
+                .get_credential_injection(account_id)
+                .await?
         } else {
             None
         };
 
-        // Build environment vars
-        let mut env_vars: Vec<(String, String)> = Vec::new();
+        // Build environment vars: workspace-level env first, then the
+        // account credential (so a credential always wins over a
+        // same-named workspace var).
+        let mut env_vars: Vec<(String, String)> = self
+            .account_manager
+            .get_workspace_env(config.workspace_id)
+            .into_iter()
+            .collect();
         if let Some(ref cred) = credential {
+            env_vars.retain(|(k, _)| k != &cred.key);
             env_vars.push((cred.key.clone(), cred.value.clone()));
         }
 
@@ -270,9 +312,7 @@ impl SessionManager {
     pub async fn stop_session(&self, session_id: Uuid) -> Result<()> {
         let pty_id = {
             let sessions = self.sessions.read().await;
-            let live = sessions
-                .get(&session_id)
-                .context("Session not found")?;
+            let live = sessions.get(&session_id).context("Session not found")?;
             live.state.pty_id.clone()
         };
 
@@ -281,9 +321,7 @@ impl SessionManager {
             // call can restore it. Best-effort: a flush failure is
             // logged but does not block the stop.
             let path = self.scrollback_path(session_id);
-            if let Err(e) =
-                std::fs::create_dir_all(&self.scrollback_dir)
-            {
+            if let Err(e) = std::fs::create_dir_all(&self.scrollback_dir) {
                 crate::forge_log!(warn, "scrollback dir create failed: {}", e);
             } else if let Err(e) = self
                 .pty_manager
@@ -333,13 +371,12 @@ impl SessionManager {
     pub async fn restart_session(&self, session_id: Uuid) -> Result<()> {
         {
             let sessions = self.sessions.read().await;
-            if let Some(live) = sessions.get(&session_id) {
-                if live.state.status == SessionStatus::Running
-                    || live.state.status == SessionStatus::Idle
-                {
-                    drop(sessions);
-                    self.stop_session(session_id).await?;
-                }
+            if let Some(live) = sessions.get(&session_id)
+                && (live.state.status == SessionStatus::Running
+                    || live.state.status == SessionStatus::Idle)
+            {
+                drop(sessions);
+                self.stop_session(session_id).await?;
             }
         }
         self.start_session(session_id).await?;
@@ -347,11 +384,7 @@ impl SessionManager {
     }
 
     /// Switch account for a session (stop, update account, restart).
-    pub async fn switch_account(
-        &self,
-        session_id: Uuid,
-        new_account_id: Uuid,
-    ) -> Result<()> {
+    pub async fn switch_account(&self, session_id: Uuid, new_account_id: Uuid) -> Result<()> {
         self.stop_session(session_id).await.ok();
 
         {
@@ -374,7 +407,8 @@ impl SessionManager {
 
         self.start_session(session_id).await?;
 
-        let _ = self.db
+        let _ = self
+            .db
             .insert_event(&crate::db::ActivityEvent {
                 id: Uuid::new_v4(),
                 workspace_id: None,
@@ -403,6 +437,97 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Delete a session and its persisted history. Stops the session
+    /// first if it is running; removes the scrollback file, the
+    /// in-memory entry, and the DB rows (session_states cascades).
+    pub async fn delete_session(&self, session_id: Uuid) -> Result<()> {
+        {
+            let sessions = self.sessions.read().await;
+            if !sessions.contains_key(&session_id) {
+                anyhow::bail!("Session not found");
+            }
+        }
+
+        // Best-effort stop; the session may already be stopped.
+        let _ = self.stop_session(session_id).await;
+
+        let scrollback = self.scrollback_path(session_id);
+        if scrollback.exists()
+            && let Err(e) = std::fs::remove_file(&scrollback)
+        {
+            crate::forge_log!(warn, "scrollback delete failed: {}", e);
+        }
+
+        // Tear down the session's git worktree, if it had one.
+        {
+            let sessions = self.sessions.read().await;
+            if let Some(live) = sessions.get(&session_id)
+                && live.config.git_worktree.is_some()
+            {
+                Self::remove_worktree(&live.config.working_directory);
+            }
+        }
+
+        self.db.delete_session(session_id).await?;
+
+        {
+            let mut sessions = self.sessions.write().await;
+            sessions.remove(&session_id);
+        }
+        self.resource_snapshots
+            .lock()
+            .expect("resource_snapshots mutex poisoned")
+            .remove(&session_id);
+
+        let _ = self
+            .db
+            .insert_event(&crate::db::ActivityEvent {
+                id: Uuid::new_v4(),
+                workspace_id: None,
+                session_id: Some(session_id),
+                event_type: "session_deleted".to_string(),
+                payload_json: None,
+                timestamp: Utc::now(),
+            })
+            .await;
+
+        Ok(())
+    }
+
+    /// Drop the in-memory entries for every session in a workspace,
+    /// stopping any that are still running. Called after a workspace
+    /// is deleted (the DB rows are removed by the FK cascade).
+    pub async fn remove_workspace_sessions(&self, workspace_id: Uuid) {
+        let ids: Vec<Uuid> = {
+            let sessions = self.sessions.read().await;
+            sessions
+                .values()
+                .filter(|s| s.config.workspace_id == workspace_id)
+                .map(|s| s.config.id)
+                .collect()
+        };
+        for session_id in ids {
+            let _ = self.stop_session(session_id).await;
+            let scrollback = self.scrollback_path(session_id);
+            if scrollback.exists() {
+                let _ = std::fs::remove_file(&scrollback);
+            }
+            {
+                let sessions = self.sessions.read().await;
+                if let Some(live) = sessions.get(&session_id)
+                    && live.config.git_worktree.is_some()
+                {
+                    Self::remove_worktree(&live.config.working_directory);
+                }
+            }
+            self.sessions.write().await.remove(&session_id);
+            self.resource_snapshots
+                .lock()
+                .expect("resource_snapshots mutex poisoned")
+                .remove(&session_id);
+        }
+    }
+
     /// List all sessions for a workspace.
     pub async fn list_sessions(&self, workspace_id: Uuid) -> Vec<SessionConfig> {
         let sessions = self.sessions.read().await;
@@ -417,6 +542,76 @@ impl SessionManager {
     pub async fn get_session_state(&self, session_id: Uuid) -> Option<SessionState> {
         let sessions = self.sessions.read().await;
         sessions.get(&session_id).map(|s| s.state.clone())
+    }
+
+    /// Get the config for a session, if any.
+    pub async fn get_session_config(&self, session_id: Uuid) -> Option<SessionConfig> {
+        let sessions = self.sessions.read().await;
+        sessions.get(&session_id).map(|s| s.config.clone())
+    }
+
+    // --- Git worktrees (FR-GIT-02/05) ---
+
+    /// Create a git worktree for a session under the daemon data dir
+    /// (`{data_dir}/worktrees/{session_id}`), on branch `branch`.
+    /// Creates the branch if it does not exist yet. Errors if the
+    /// workspace root is not a git repository or git is unavailable.
+    async fn create_worktree(
+        &self,
+        workspace_root: &str,
+        branch: &str,
+        session_id: Uuid,
+    ) -> Result<String> {
+        let dir = self.worktrees_dir.join(session_id.to_string());
+        std::fs::create_dir_all(&self.worktrees_dir).context("worktrees dir create failed")?;
+        let dir_str = dir.to_string_lossy().to_string();
+
+        // Try to create the branch alongside the worktree; if the
+        // branch already exists, check it out into the worktree.
+        let with_new_branch = run_git(workspace_root, &["worktree", "add", &dir_str, "-b", branch]);
+        if with_new_branch.is_ok() {
+            return Ok(dir_str);
+        }
+        run_git(workspace_root, &["worktree", "add", &dir_str, branch]).with_context(|| {
+            format!(
+                "git worktree add failed for branch '{}' (is {} a git repository?)",
+                branch, workspace_root
+            )
+        })?;
+        Ok(dir_str)
+    }
+
+    /// Remove a session's worktree. Resolves the parent repository
+    /// from inside the worktree itself so this works even after the
+    /// owning workspace row is gone. Best-effort: failures are logged.
+    fn remove_worktree(worktree_dir: &str) {
+        if !std::path::Path::new(worktree_dir).exists() {
+            return;
+        }
+        // The common git dir lives in the main repository; its parent
+        // is the repo root we must run `worktree remove` from.
+        let repo_root = run_git(
+            worktree_dir,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .ok()
+        .and_then(|out| {
+            std::path::PathBuf::from(out.trim())
+                .parent()
+                .map(|p| p.to_path_buf())
+        });
+        let removed = match repo_root {
+            Some(root) => run_git(
+                &root.to_string_lossy(),
+                &["worktree", "remove", "--force", worktree_dir],
+            )
+            .is_ok(),
+            None => false,
+        };
+        if !removed {
+            crate::forge_log!(warn, "git worktree remove failed for {}", worktree_dir);
+            let _ = std::fs::remove_dir_all(worktree_dir);
+        }
     }
 
     /// Spawn a background task that monitors PTY output for rate-limit
@@ -476,9 +671,7 @@ impl SessionManager {
                                     }
                                 }
 
-                                if let Ok(Some(state)) =
-                                    db.get_session_state(session_id).await
-                                {
+                                if let Ok(Some(state)) = db.get_session_state(session_id).await {
                                     let mut updated = state;
                                     updated.status = SessionStatus::RateLimited;
                                     let _ = db.upsert_session_state(&updated).await;
@@ -514,13 +707,62 @@ impl SessionManager {
         });
     }
 
-    /// Check for sessions whose PTY process has exited and update their status.
+    /// Number of resource snapshots retained per session before older samples are evicted.
+    pub const RESOURCE_SNAPSHOT_RETENTION: usize = 60;
+
+    /// Record a resource snapshot for a session. Snapshots are kept
+    /// newest-first in a fixed-size ring (`RESOURCE_SNAPSHOT_RETENTION`).
+    /// Callers are responsible for actually fetching the snapshot
+    /// from the OS (see `crate::monitor::ResourceMonitor`).
+    pub fn record_resource_snapshot(&self, snapshot: ResourceSnapshot) {
+        let mut map = self
+            .resource_snapshots
+            .lock()
+            .expect("resource_snapshots mutex poisoned");
+        let entry = map
+            .entry(snapshot.session_id)
+            .or_insert_with(|| VecDeque::with_capacity(Self::RESOURCE_SNAPSHOT_RETENTION));
+        entry.push_front(snapshot);
+        while entry.len() > Self::RESOURCE_SNAPSHOT_RETENTION {
+            entry.pop_back();
+        }
+    }
+
+    /// Return the recorded resource snapshots for a session, newest
+    /// first. Returns an empty vec if the session has no samples yet.
+    pub fn list_resource_snapshots(&self, session_id: Uuid) -> Vec<ResourceSnapshot> {
+        let map = self
+            .resource_snapshots
+            .lock()
+            .expect("resource_snapshots mutex poisoned");
+        map.get(&session_id)
+            .map(|dq| dq.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Return `(session_id, pid)` pairs for sessions that are currently
+    /// `Running` and have a known PTY pid. Used by the periodic resource
+    /// monitor task in `main.rs` to poll process resource usage.
+    pub async fn running_sessions_with_pid(&self) -> Vec<(Uuid, u32)> {
+        let sessions = self.sessions.read().await;
+        sessions
+            .iter()
+            .filter(|(_, live)| {
+                matches!(live.state.status, SessionStatus::Running) && live.state.pid.is_some()
+            })
+            .filter_map(|(id, live)| live.state.pid.map(|pid| (*id, pid)))
+            .collect()
+    }
     /// Periodically flush active session scrollbacks to disk so that
     /// a hard crash between explicit stops does not lose recent output.
     /// Best-effort: flush failures are logged but do not block subsequent
     /// iterations. The same per-session path used by `stop_session` is
     /// reused here so the next `start_session` sees the latest content.
-    pub async fn flush_active_scrollback(&self) {
+    /// Returns the number of active sessions whose scrollback was
+    /// successfully flushed to disk. Best-effort: a flush failure is
+    /// logged and the session is skipped, so the returned count
+    /// reflects what was actually written.
+    pub async fn flush_active_scrollback(&self) -> usize {
         let active: Vec<(Uuid, String)> = {
             let sessions = self.sessions.read().await;
             sessions
@@ -544,18 +786,23 @@ impl SessionManager {
         };
 
         if active.is_empty() {
-            return;
+            return 0;
         }
 
         if let Err(e) = std::fs::create_dir_all(&self.scrollback_dir) {
             crate::forge_log!(warn, "scrollback dir create failed: {}", e);
-            return;
+            return 0;
         }
 
+        let mut flushed = 0usize;
         for (session_id, pty_id) in active {
             let path = self.scrollback_path(session_id);
-            match self.pty_manager.flush_scrollback_to_disk(&pty_id, &path).await {
-                Ok(()) => {}
+            match self
+                .pty_manager
+                .flush_scrollback_to_disk(&pty_id, &path)
+                .await
+            {
+                Ok(()) => flushed += 1,
                 Err(e) => {
                     crate::forge_log!(
                         warn,
@@ -566,8 +813,8 @@ impl SessionManager {
                 }
             }
         }
+        flushed
     }
-
     pub async fn check_exited_sessions(&self) {
         let session_ids: Vec<Uuid> = {
             let sessions = self.sessions.read().await;
@@ -589,25 +836,73 @@ impl SessionManager {
                     .and_then(|s| s.state.pty_id.clone())
             };
 
-            if let Some(ref pty_id) = pty_id {
-                if !self.pty_manager.is_alive(pty_id).await {
-                    let mut sessions = self.sessions.write().await;
-                    if let Some(live) = sessions.get_mut(&session_id) {
-                        live.state.status = SessionStatus::Stopped;
-                        live.state.pid = None;
-                        let _ = self.db.upsert_session_state(&live.state).await;
+            if let Some(ref pty_id) = pty_id
+                && !self.pty_manager.is_alive(pty_id).await
+            {
+                let mut sessions = self.sessions.write().await;
+                if let Some(live) = sessions.get_mut(&session_id) {
+                    live.state.status = SessionStatus::Stopped;
+                    live.state.pid = None;
+                    let _ = self.db.upsert_session_state(&live.state).await;
 
-                        let _ = self.event_tx.send(IpcEvent::SessionStatusChanged {
-                            session_id,
-                            status: SessionStatus::Stopped,
-                        });
-                        let _ = self.event_tx.send(IpcEvent::SessionStopped {
-                            session_id,
-                            exit_code: live.state.last_exit_code,
-                        });
-                    }
+                    let _ = self.event_tx.send(IpcEvent::SessionStatusChanged {
+                        session_id,
+                        status: SessionStatus::Stopped,
+                    });
+                    let _ = self.event_tx.send(IpcEvent::SessionStopped {
+                        session_id,
+                        exit_code: live.state.last_exit_code,
+                    });
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    fn sample_snapshot(session_id: Uuid, cpu: f32, mem: u64) -> ResourceSnapshot {
+        ResourceSnapshot {
+            session_id,
+            timestamp: Utc::now(),
+            cpu_percent: cpu,
+            memory_bytes: mem,
+        }
+    }
+
+    #[test]
+    fn record_then_list_round_trips_newest_first() {
+        // Build a VecDeque-shaped ring manually because the
+        // SessionManager constructor needs a DB. We only want
+        // to assert ordering invariants of the ring here; the
+        // SessionManager wiring is covered by the integration
+        // tests in tests/session_smoke.rs.
+        let session_id = Uuid::new_v4();
+        let mut dq: VecDeque<ResourceSnapshot> = VecDeque::new();
+        dq.push_front(sample_snapshot(session_id, 1.0, 100));
+        dq.push_front(sample_snapshot(session_id, 2.0, 200));
+        dq.push_front(sample_snapshot(session_id, 3.0, 300));
+        let ordered: Vec<f32> = dq.iter().map(|s| s.cpu_percent).collect();
+        assert_eq!(ordered, vec![3.0, 2.0, 1.0]);
+    }
+
+    #[test]
+    fn ring_evicts_oldest_past_retention() {
+        // 100 pushes into a 60-cap ring should leave the latest 60.
+        let cap = 60usize;
+        let mut dq: VecDeque<u32> = VecDeque::with_capacity(cap);
+        for i in 0..100u32 {
+            dq.push_front(i);
+            while dq.len() > cap {
+                dq.pop_back();
+            }
+        }
+        assert_eq!(dq.len(), cap);
+        let ordered: Vec<u32> = dq.iter().copied().collect();
+        assert_eq!(ordered[0], 99);
+        assert_eq!(*ordered.last().unwrap(), 40);
     }
 }

@@ -3,9 +3,12 @@
 
 pub mod account;
 pub mod db;
+pub mod git;
+pub mod health;
 pub mod ipc;
 pub mod log;
 pub mod monitor;
+pub mod oauth;
 pub mod provider;
 pub mod pty;
 pub mod session;

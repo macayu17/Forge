@@ -1,0 +1,156 @@
+name: ci
+
+# Continuous integration for the FORGE workspace. Runs on every
+# pull request and every push to main. The full daemon test suite
+# is gated on the merge to main; PRs get the fast suite (build +
+# unit + smoke) so feedback stays quick.
+#
+# In addition to the Rust tests, this workflow exercises the npm
+# distribution path on Linux x64 and Windows x64: it builds the CLI
+# binary, packages it into the platform package layout, then runs
+# `npx @forge-agent/cli forge doctor` end-to-end.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: rust-tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: install-rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: build-workspace
+        run: cargo build --workspace --all-targets
+
+      - name: test-forge-daemon
+        run: cargo test -p forge-daemon --tests
+
+      - name: test-forge-cli
+        run: cargo test -p forge-cli
+
+      - name: test-forge-shared
+        run: cargo test -p forge-shared
+
+  npm-smoke-linux:
+    name: npm-smoke (linux-x64)
+    needs: rust
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: install-rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: install-node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: build-cli-binary
+        run: cargo build --release -p forge-cli
+
+      - name: stage-platform-package
+        # Drop the binary into the linux-x64-gnu platform package.
+        # We do not run the full matrix in CI smoke; the full
+        # matrix runs in release-npm.yml.
+        run: |
+          mkdir -p npm/platforms/forge-cli-linux-x64-gnu/bin
+          cp target/release/forge npm/platforms/forge-cli-linux-x64-gnu/bin/forge
+          chmod +x npm/platforms/forge-cli-linux-x64-gnu/bin/forge
+
+      - name: pack-and-install
+        # Pack each npm package into a .tgz and install via npm
+        # with the local file URLs. This exercises the real npm
+        # resolver + the postinstall script, but never touches the
+        # public registry.
+        run: |
+          set -e
+          for pkg in npm/platforms/forge-cli-linux-x64-gnu \
+                     npm/forge-cli; do
+            (cd "$pkg" && npm pack --pack-destination /tmp/forge-pack)
+          done
+          mkdir -p /tmp/forge-install
+          (cd /tmp/forge-install && \
+            npm init -y >/dev/null && \
+            npm install --no-audit --no-fund /tmp/forge-pack/forge-agent-cli-*.tgz /tmp/forge-pack/forge-agent-cli-linux-x64-gnu-*.tgz)
+
+      - name: run-forge-doctor
+        # AGENTS.md Phase 8 exit criteria: `npx @forge-agent/cli
+        # forge doctor` must run on Linux x64.
+        run: |
+          (cd /tmp/forge-install && npx --no-install @forge-agent/cli doctor)
+
+  npm-smoke-windows:
+    name: npm-smoke (windows-x64)
+    needs: rust
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+
+      - name: install-rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: install-node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: build-cli-binary
+        run: cargo build --release -p forge-cli
+
+      - name: stage-platform-package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path npm/platforms/forge-cli-win32-x64/bin -Force | Out-Null
+          Copy-Item target/release/forge.exe npm/platforms/forge-cli-win32-x64/bin/forge.exe
+
+      - name: pack-and-install
+        shell: pwsh
+        run: |
+          Set-Location $env:GITHUB_WORKSPACE
+          $env:PATH = "C:\Program Files\nodejs;" + $env:PATH
+          node --version
+          New-Item -ItemType Directory -Path C:/tmp/forge-pack -Force | Out-Null
+          foreach ($pkg in @("npm/platforms/forge-cli-win32-x64", "npm/forge-cli")) {
+            Push-Location $pkg
+            npm pack --pack-destination C:/tmp/forge-pack
+            Pop-Location
+          }
+          New-Item -ItemType Directory -Path C:/tmp/forge-install -Force | Out-Null
+          Push-Location C:/tmp/forge-install
+          npm init -y | Out-Null
+          npm install --no-audit --no-fund C:/tmp/forge-pack/forge-agent-cli-0.1.0.tgz C:/tmp/forge-pack/forge-agent-cli-win32-x64-0.1.0.tgz
+          Pop-Location
+
+      - name: run-forge-doctor
+        shell: pwsh
+        run: |
+          Push-Location C:/tmp/forge-install
+          npx --no-install @forge-agent/cli doctor
+          Pop-Location

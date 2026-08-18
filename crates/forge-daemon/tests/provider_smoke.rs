@@ -41,8 +41,18 @@ fn registry_providers_have_distinct_names_and_env_vars() {
     let env_vars: Vec<&str> = reg.values().map(|p| p.env_var_name()).collect();
     let unique_names: HashSet<&&str> = names.iter().collect();
     let unique_env: HashSet<&&str> = env_vars.iter().collect();
-    assert_eq!(unique_names.len(), names.len(), "duplicate provider names: {:?}", names);
-    assert_eq!(unique_env.len(), env_vars.len(), "duplicate env vars: {:?}", env_vars);
+    assert_eq!(
+        unique_names.len(),
+        names.len(),
+        "duplicate provider names: {:?}",
+        names
+    );
+    assert_eq!(
+        unique_env.len(),
+        env_vars.len(),
+        "duplicate env vars: {:?}",
+        env_vars
+    );
     assert!(env_vars.contains(&"ANTHROPIC_API_KEY"));
     assert!(env_vars.contains(&"OPENAI_API_KEY"));
 }
@@ -72,8 +82,7 @@ fn registry_providers_have_rate_limit_patterns() {
         assert!(
             has_universal,
             "{:?} rate-limit patterns must include a universal 429/rate token: {:?}",
-            pt,
-            patterns
+            pt, patterns
         );
     }
 }
@@ -140,11 +149,7 @@ fn build_spawn_command_injects_credential_env() {
             let v = v
                 .and_then(|vv| vv.to_str().map(|s| s.to_string()))
                 .unwrap_or_default();
-            if k.is_empty() {
-                None
-            } else {
-                Some((k, v))
-            }
+            if k.is_empty() { None } else { Some((k, v)) }
         })
         .collect();
     let found = envs
@@ -180,4 +185,3 @@ fn build_spawn_command_omits_credential_env_when_none() {
         envs
     );
 }
-

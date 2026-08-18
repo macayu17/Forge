@@ -1,3 +1,3 @@
 pub mod manager;
 
-pub use manager::{PtyManager, PtyHandle, PtySize};
+pub use manager::{PtyHandle, PtyManager, PtySize};

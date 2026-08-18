@@ -1,0 +1,27 @@
+{
+  "name": "@forge-agent/tui-darwin-arm64",
+  "version": "0.1.0",
+  "description": "FORGE TUI binary for aarch64-apple-darwin. Bundled by scripts/build-npm-packages.sh; do not edit the binary by hand.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/forge-agent/forge.git",
+    "directory": "npm/platforms/tui-darwin-arm64"
+  },
+  "homepage": "https://github.com/forge-agent/forge#readme",
+  "bugs": {
+    "url": "https://github.com/forge-agent/forge/issues"
+  },
+  "bin": {
+    "forge-tui": "bin/forge-tui"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ]
+}

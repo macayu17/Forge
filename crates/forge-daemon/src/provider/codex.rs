@@ -33,7 +33,7 @@ impl AgentProvider for CodexProvider {
         credential: Option<&CredentialInjection>,
     ) -> Command {
         let mut cmd = Command::new("codex");
-        
+
         // Add arguments
         for arg in &session.args {
             cmd.arg(arg);

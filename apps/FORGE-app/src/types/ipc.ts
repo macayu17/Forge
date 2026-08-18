@@ -19,6 +19,11 @@ export interface RateLimitDetectedEvent {
   payload: { session_id: Uuid; matched_pattern: string };
 }
 
+export interface AccountAutoSwitchedEvent {
+  type: 'AccountAutoSwitched';
+  payload: { session_id: Uuid; to_account: Uuid; to_label: string };
+}
+
 export interface TokenUsageUpdatedEvent {
   type: 'TokenUsageUpdated';
   payload: { session_id: Uuid; label: string; count: number };
@@ -34,16 +39,35 @@ export interface WorkspaceUpdatedEvent {
   payload: { workspace_id: Uuid };
 }
 
+export interface HealthReport {
+  status: 'Healthy' | 'Degraded' | 'Unhealthy';
+  last_tick_at_ms: number;
+  warnings: number;
+  errors: number;
+}
+
 export interface DaemonHealthEvent {
   type: 'DaemonHealth';
-  payload: { status: 'ok' | 'degraded' | 'unhealthy' };
+  payload: HealthReport;
+}
+
+export interface ResourceSnapshotTakenEvent {
+  type: 'ResourceSnapshotTaken';
+  payload: {
+    session_id: Uuid;
+    timestamp: string;
+    cpu_percent: number;
+    memory_bytes: number;
+  };
 }
 
 export type IpcEvent =
   | PtyOutputEvent
   | SessionStatusChangedEvent
   | RateLimitDetectedEvent
+  | AccountAutoSwitchedEvent
   | TokenUsageUpdatedEvent
   | SessionStoppedEvent
   | WorkspaceUpdatedEvent
-  | DaemonHealthEvent;
+  | DaemonHealthEvent
+  | ResourceSnapshotTakenEvent;
